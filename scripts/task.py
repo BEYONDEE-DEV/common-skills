@@ -76,7 +76,7 @@ class Config:
 CFG: Config  # main() 에서 채운다
 
 # PR 본문에서 사람이(AI 가) 채우는 칸. 커밋·관련 PR 은 스크립트가 붙인다.
-REQUIRED_SECTIONS = ["요청", "요청 밖 변경", "주의해서 볼 곳", "데이터 흐름", "파일별 변경", "확인"]
+REQUIRED_SECTIONS = ["요청", "요청 밖 변경", "DB 변경", "주의해서 볼 곳", "데이터 흐름", "파일별 변경", "확인"]
 FILES_SECTION = "파일별 변경"
 PLACEHOLDER = "TODO"
 
@@ -371,7 +371,8 @@ def skeleton(files: list[tuple[str, str]]) -> str:
     sections = [
         ("요청", [f"- {PLACEHOLDER} 사람이 시킨 것 1~3줄"]),
         ("요청 밖 변경", [f"- {PLACEHOLDER} 시키지 않았는데 바뀐 것. 없으면 \"없음\""]),
-        ("주의해서 볼 곳", [f"- {PLACEHOLDER} DB 스키마·API 형식·설정·권한·외부 호출·삭제된 코드. 없으면 \"없음\""]),
+        ("DB 변경", [f"- {PLACEHOLDER} 테이블·컬럼·인덱스 `기존 → 변경`, 돌릴 SQL(본문에 그대로 + 파일 경로), 기존 데이터 영향, 적용 순서(배포 전/후). 없으면 \"없음\""]),
+        ("주의해서 볼 곳", [f"- {PLACEHOLDER} API 형식·설정·권한·외부 호출·삭제된 코드. 없으면 \"없음\""]),
         ("데이터 흐름", [f"{PLACEHOLDER} 호출 경로·데이터·저장 위치가 바뀌면 mermaid 시퀀스 + 구간별 기존/변경 표. 아니면 \"변경 없음\""]),
         (FILES_SECTION, files_table(files, {})),
         ("확인", [f"- 함: {PLACEHOLDER}", f"- 못 함: {PLACEHOLDER}"]),
@@ -392,6 +393,14 @@ def refresh_files(text: str, files: list[tuple[str, str]]) -> str:
     new_sections = [(n, files_table(files, known) if n == FILES_SECTION else l) for n, l in sections]
     if not any(n == FILES_SECTION for n, _ in sections):
         new_sections.append((FILES_SECTION, files_table(files, known)))
+    # 양식에 칸이 새로 생기면(예: DB 변경) 예전 본문에도 빈 칸을 제자리에 넣는다
+    blank = dict(parse_sections(skeleton([]))[1])
+    for i, need in enumerate(REQUIRED_SECTIONS):
+        if need in (n for n, _ in new_sections):
+            continue
+        before = [n for n in REQUIRED_SECTIONS[:i] if n in (m for m, _ in new_sections)]
+        at = next(j for j, (n, _) in enumerate(new_sections) if n == before[-1]) + 1 if before else 0
+        new_sections.insert(at, (need, blank[need]))
     return render_sections(title, new_sections)
 
 

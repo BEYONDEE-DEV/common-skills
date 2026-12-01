@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -81,6 +82,9 @@ def body(title: str, rows: list[tuple[str, str]]) -> str:
         - {title}
 
         ## 요청 밖 변경
+        - 없음
+
+        ## DB 변경
         - 없음
 
         ## 주의해서 볼 곳
@@ -226,6 +230,27 @@ class TaskTests(unittest.TestCase):
         pr = self.prs()[0]
         self.assertEqual(pr["title"], "A 추가")
         self.assertTrue(pr["body"].startswith("## 이슈\n- 없음"), pr["body"][:60])
+
+    def test_db_section_required_and_added_to_old_body(self) -> None:
+        self.task("new", "t1", "api", "--no-issue")
+        api = self.root / "worktrees/t1/api"
+        self.commit(api, "a.txt", "add a")
+        self.task("pr", "t1", "--prepare")
+        md = self.root / "worktrees/t1/.pr/api.md"
+        self.assertIn("## DB 변경\n- TODO", md.read_text(), "새 틀에 DB 변경 칸이 있다")
+
+        old = body("A 추가", [("a.txt", "+1 −0")]).replace("## DB 변경\n- 없음\n\n", "")
+        md.write_text(old)
+        self.assertIn("'## DB 변경' 칸이 없음", self.task("pr", "t1").stderr)
+        self.assertEqual(self.prs() if (self.tmp / "gh.json").exists() else [], [])
+
+        self.task("pr", "t1", "--prepare")
+        text = md.read_text()
+        self.assertIn("## 요청 밖 변경\n- 없음\n\n## DB 변경\n- TODO", text, "예전 본문에도 제자리에 빈 칸을 넣는다")
+        self.assertIn("| `a.txt` | +1 −0 | 추가 — 요청 |", text, "이미 쓴 내용은 남는다")
+        md.write_text(re.sub(r"## DB 변경\n- TODO[^\n]*", "## DB 변경\n- 없음", text))
+        out = self.task("pr", "t1")
+        self.assertEqual(out.returncode, 0, out.stderr)
 
     def test_done_refuses_unpushed_then_cleans(self) -> None:
         self.task("new", "t1", "api", "--no-issue")
