@@ -22,3 +22,19 @@
 - PR 본문의 파일 표는 git diff 에서 만들고, 빠진 파일이나 `TODO` 가 남으면 어떤 레포도 올리지 않습니다.
 - 충돌 때문에 직접 rebase 했을 때만 `--rebased` 로 `--force-with-lease` push 합니다.
 - herdr 안에서 쓰면 작업마다 워크스페이스가 생깁니다. `.task.toml` 의 `[herdr] orchestrator` 를 정하면 새 작업은 그 워크스페이스에서만 만들어지고(작업 탭 에이전트가 작업을 늘리지 않게), `[herdr] label = "└ {task}"` 로 작업 워크스페이스가 오케스트레이터 아래처럼 보이게 할 수 있습니다.
+
+## herdr 에서 나눠 맡기기 (orchestrate)
+
+herdr 안(`HERDR_ENV=1`)에서만 씁니다. 일반 터미널에서는 쓰지 않고 평소처럼 직접 작업합니다.
+
+```text
+(오케스트레이터 워크스페이스)  web 에 로그인 기기 표시 추가해줘
+  → 이슈·에이전트 종류(Claude/Codex)만 묻고
+  → task new + .handoff/brief.md + 작업 워크스페이스에 에이전트 띄우기 + "brief 읽고 1단계부터"
+  → 시작 확인 한 번, 짧게 보고. 이후 질문·결과는 그 작업 탭에서
+(작업 워크스페이스)  리뷰는 Codex 탭으로 → herdr 새 탭에 Codex 를 띄워 맡김
+```
+
+- 오케스트레이터는 `.task.toml` 의 `[herdr] orchestrator` 이름의 워크스페이스입니다. 범위·방식 질문, 작업 탭 내용 전달·요약, 지켜보기·알림, 직접 구현, 머지는 하지 않습니다.
+- 에이전트를 띄울 때 붙일 인자(Codex 모델·샌드박스 등)는 `[herdr] claude_args`·`codex_args` 에 둡니다. 형식은 [skills/orchestrate/SKILL.md](./skills/orchestrate/SKILL.md).
+- 프로젝트 AGENTS.md 에는 "herdr 안이면 orchestrate 스킬을 먼저 읽고 따른다" 는 연결 문장만 두면 Claude 와 Codex 가 같은 규칙을 씁니다.
