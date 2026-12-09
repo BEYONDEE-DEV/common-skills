@@ -17,8 +17,9 @@ BEYONDEE Skills is a shared agent-skill plugin that works in both **Codex** and 
 |---|---|---|---|
 | Task | `$common-skills:task` | `/common-skills:task` | 작업마다 여러 레포 worktree 폴더 만들기·상태·머지 후 정리 |
 | PR | `$common-skills:pr` | `/common-skills:pr` | 사람이 읽을 PR 본문을 diff 와 대조해 검사하고 PR 생성·갱신 |
+| Orchestrate | `$common-skills:orchestrate` | `/common-skills:orchestrate` | herdr 안에서만: 오케스트레이터 워크스페이스가 요청을 작업 워크스페이스 에이전트에게 넘기고, 작업 탭은 다른 에이전트를 새 탭으로 띄움 |
 
-Both skills run `scripts/task.py`, which reads the project rules from `.task.toml` at the project root. See [USAGE.ko.md](./USAGE.ko.md).
+Task and PR run `scripts/task.py`, which reads the project rules from `.task.toml` at the project root. Orchestrate applies only inside herdr (`HERDR_ENV=1`) and reads `[herdr]` from the same file. See [USAGE.ko.md](./USAGE.ko.md).
 
 Requirements: Python 3.11+, `git`, and an authenticated `gh` CLI.
 
