@@ -28,7 +28,7 @@ FAKE_GH = textwrap.dedent('''\
         head, state = opt("--head"), (opt("--state") or "open").upper()
         rows = [p for p in data["prs"] if p["repo"] == repo and p["head"] == head and (state == "ALL" or p["state"] == state)]
         print(json.dumps([{"number": p["number"], "state": p["state"], "url": p["url"], "baseRefName": p["base"],
-                           "mergeable": "MERGEABLE"} for p in rows]))
+                           "mergeable": "MERGEABLE", "headRefOid": p.get("head_oid", "")} for p in rows]))
     elif args[:2] == ["pr", "create"]:
         n = len(data["prs"]) + 1
         url = f"https://github.com/fake/{repo}/pull/{n}"
@@ -378,6 +378,117 @@ class TaskTests(unittest.TestCase):
             stray.kill()
             stray.wait()
         self.assertEqual(self.task("done", "t1").returncode, 0)
+
+    # ---------- done 과 원격 작업 브랜치 ----------
+
+    def pushed_task(self, task: str = "t1") -> tuple[Path, str]:
+        """작업을 만들고 커밋 하나를 원격 작업 브랜치에 올린다. (worktree, 원격 끝 커밋)"""
+        self.task("new", task, "api", "--no-issue")
+        wt = self.root / "worktrees" / task / "api"
+        self.commit(wt, "a.txt", "work")
+        self.sh("git", "push", "-q", "origin", f"HEAD:refs/heads/dev-feature-{task}", cwd=wt)
+        return wt, self.sh("git", "rev-parse", "HEAD", cwd=wt)
+
+    def add_pr(self, state: str, head_oid: str, head: str = "dev-feature-t1", repo: str = "api") -> None:
+        db = self.tmp / "gh.json"
+        data = json.loads(db.read_text()) if db.exists() else {"prs": []}
+        n = len(data["prs"]) + 1
+        data["prs"].append({"repo": repo, "number": n, "head": head, "base": "dev", "title": "t", "body": "",
+                            "state": state, "url": f"https://github.com/fake/{repo}/pull/{n}", "head_oid": head_oid})
+        db.write_text(json.dumps(data))
+
+    def remote_branch(self, branch: str = "dev-feature-t1", repo: str = "api") -> str:
+        return self.sh("git", "ls-remote", str(self.tmp / "remotes" / f"{repo}.git"), f"refs/heads/{branch}", cwd=self.tmp)
+
+    def test_done_deletes_remote_branch_of_merged_pr(self) -> None:
+        self.use_herdr("w1", [{"workspace_id": "w1", "label": "proj"}])
+        self.task("new", "t2", "api", "--no-issue")  # 다른 작업의 원격 브랜치는 건드리지 않는다
+        self.sh("git", "push", "-q", "origin", "HEAD:refs/heads/dev-feature-t2", cwd=self.root / "worktrees/t2/api")
+        _, tip = self.pushed_task()
+        self.add_pr("CLOSED", "0" * 40)
+        self.add_pr("MERGED", tip)  # 닫힌 뒤 다시 올려 머지: 가장 최근 PR 로 본다
+        out = self.task("done", "t1")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("원격 브랜치 dev-feature-t1 지움 (PR #2 머지됨)", out.stdout)
+        self.assertEqual(self.remote_branch(), "")
+        self.assertNotEqual(self.remote_branch("dev-feature-t2"), "")
+        self.assertEqual(self.labels(), ["proj", "└ t2"], "남긴 게 없으면 워크스페이스를 닫는다")
+
+    def test_done_keeps_remote_branch_and_workspace(self) -> None:
+        cases = [
+            ("없음", [], "PR 없음"),
+            ("열림", [("MERGED", "tip"), ("OPEN", "tip")], "PR #2 열려 있음"),  # 머지 뒤 같은 브랜치로 다시 올림
+            ("닫힘", [("CLOSED", "tip")], "PR #1 머지 안 되고 닫힘"),
+            ("새 커밋", [("MERGED", "old")], "PR #1 머지 뒤 새 커밋이 올라옴"),
+        ]
+        self.use_herdr("w1", [{"workspace_id": "w1", "label": "proj"}])
+        for name, prs, why in cases:
+            with self.subTest(name):
+                (self.tmp / "gh.json").unlink(missing_ok=True)
+                wt, tip = self.pushed_task()
+                old = self.sh("git", "rev-parse", "HEAD~1", cwd=wt)
+                for state, oid in prs:
+                    self.add_pr(state, tip if oid == "tip" else old)
+                self.env["HERDR_WORKSPACE_ID"] = herdr_ws = next(
+                    w["workspace_id"] for w in json.loads((self.tmp / "herdr.json").read_text())["workspaces"]
+                    if w["label"] == "└ t1")
+                out = self.task("done", "t1", "--force")
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn(f"원격 브랜치 dev-feature-t1 남김 — {why}", out.stdout)
+                self.assertIn("닫지 않았습니다", out.stdout)
+                self.assertEqual(self.remote_branch().split()[0], tip)
+                self.assertFalse((self.root / "worktrees/t1").exists(), "로컬 정리는 다 한다")
+                time.sleep(1.5)
+                self.assertIn("└ t1", self.labels(), "남긴 게 있으면 작업 탭을 닫지 않는다")
+                # 다음 경우를 위해 되돌린다
+                self.sh("git", "push", "-q", "origin", "--delete", "dev-feature-t1", cwd=self.root / "api")
+                data = json.loads((self.tmp / "herdr.json").read_text())
+                data["workspaces"] = [w for w in data["workspaces"] if w["workspace_id"] != herdr_ws]
+                (self.tmp / "herdr.json").write_text(json.dumps(data))
+                self.env["HERDR_WORKSPACE_ID"] = "w1"
+
+    def test_done_skips_missing_remote_branch_silently(self) -> None:
+        _, tip = self.pushed_task()
+        self.add_pr("MERGED", tip)
+        self.sh("git", "push", "-q", "origin", "--delete", "dev-feature-t1", cwd=self.root / "api")  # GitHub 자동 삭제
+        out = self.task("done", "t1")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("원격 브랜치", out.stdout)
+
+    def test_done_stops_when_remote_delete_fails(self) -> None:
+        wt, tip = self.pushed_task()
+        self.add_pr("MERGED", tip)
+        hook = self.tmp / "remotes/api.git/hooks/pre-receive"
+        hook.write_text("#!/bin/sh\necho protected >&2\nexit 1\n")
+        hook.chmod(0o755)
+        out = self.task("track", "t1", "--cleanup", f"touch {self.tmp / 'cleanup-ran'}")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        out = self.task("done", "t1")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("원격 브랜치 dev-feature-t1 를 지우지 못했습니다", out.stderr)
+        self.assertNotEqual(self.remote_branch(), "")
+        self.assertTrue(wt.exists(), "worktree 를 지우지 않는다")
+        self.assertFalse((self.tmp / "cleanup-ran").exists(), "띄운 것 정리도 하지 않는다")
+
+        hook.unlink()
+        out = self.task("done", "t1")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(self.remote_branch(), "")
+
+    def test_done_rerun_after_remote_deleted_then_stopped(self) -> None:
+        wt, tip = self.pushed_task()
+        self.add_pr("MERGED", tip)
+        stray = subprocess.Popen(["sleep", "300"], cwd=wt)
+        try:
+            out = self.task("done", "t1")
+            self.assertIn("목록에 없는 프로세스", out.stderr)
+            self.assertEqual(self.remote_branch(), "", "원격 브랜치는 이미 지웠다")
+        finally:
+            stray.kill()
+            stray.wait()
+        out = self.task("done", "t1")
+        self.assertEqual(out.returncode, 0, "원격에만 있던 커밋은 머지된 PR 로 통과한다: " + out.stderr)
+        self.assertFalse((self.root / "worktrees/t1").exists())
 
     def wait_labels(self, expected: list[str], seconds: float = 5) -> list[str]:
         end = time.monotonic() + seconds
