@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""task — 작업 단위 멀티레포 worktree 관리 (new / list / status / pr / done)
+"""task — 작업 단위 멀티레포 worktree 관리 (new / list / status / pr / run / track / done)
 
 프로젝트 루트(.task.toml 이 있는 폴더)에 레포들이 나란히 있고, 작업마다
 <worktrees>/<작업>/<레포> worktree 를 만든다. 규칙은 .task.toml 에서 읽는다.
@@ -12,8 +12,12 @@
   · 충돌 때문에 직접 rebase 한 경우에만 --rebased 로 --force-with-lease push.
 - PR 본문은 <worktrees>/<작업>/.pr/<레포>.md 에 쓴다(형식은 pr 스킬). 파일별 변경 표의 파일 목록은 git diff 에서 뽑고,
   빠진 파일·TODO 가 남으면 어떤 레포도 올리지 않는다. 커밋 목록과 관련 PR 링크는 스크립트가 붙인다.
+- 작업에서 띄운 것(오래 도는 프로세스, 작업 폴더 밖에 만든 파일, 정리 때 돌릴 명령)은 띄울 때 작업 기록(.task.json)
+  launched 목록에 적는다: run 으로 띄우거나 track 으로 더한다.
 - done 은 잃을 커밋이 없을 때만 지운다: 미커밋 변경이 없고, (원격에 없는 커밋이 없거나 || 머지된 PR 이 있거나).
+  그다음 launched 목록의 프로세스를 끄고, 목록에 없는 프로세스가 작업 폴더에서 돌면 멈춘다. 목록의 정리 명령·파일을 처리하고 지운다.
 - herdr 안에서 실행하면 작업 워크스페이스를 만들고(이름은 [herdr] label, cwd 는 프로젝트 루트) done 때 닫는다.
+  done 을 그 작업 워크스페이스 안에서 실행했으면 정리가 다 끝난 뒤 떨어진 프로세스로 잠시 뒤 닫는다.
   [herdr] orchestrator 가 있으면 새 작업은 그 이름의 워크스페이스에서만 만든다(작업 탭 에이전트가 작업을 늘리지 않게).
 
 .task.toml 예 (키를 빼면 기본값: worktrees="worktrees", branch_prefix="feature-", default_base="dev",
@@ -40,8 +44,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import tomllib
 from pathlib import Path
 
@@ -615,13 +621,211 @@ def cmd_pr(a: argparse.Namespace) -> None:
 
 # ---------- done ----------
 
+# ---------- run / track: 작업에서 띄운 것 목록 ----------
+#
+# .task.json 의 launched 에 적는다. done 이 이 목록대로 끄고 지운다.
+#   {"kind": "proc", "pid": 1234, "started": "<ps lstart>", "group": true, "cmd": "...", "log": "..."}
+#   {"kind": "path", "path": "/abs/path"}
+#   {"kind": "cleanup", "cmd": "docker rm -f x", "cwd": "/abs/dir"}
+
+LAUNCHED = "launched"
+SELF_CLOSE_DELAY = 1  # 자기 워크스페이스를 닫기 전 기다리는 초. done 명령이 먼저 끝나게 하는 만큼만.
+
+
+def proc_started(pid: int) -> str:
+    """프로세스 시작 시각(없으면 ""). 같은 pid 가 다른 프로세스에 다시 쓰였는지 가린다."""
+    # 실행 환경마다 언어·시간대가 달라도 같은 값이 나오게 고정한다.
+    return run(["env", "LC_ALL=C", "TZ=UTC", "ps", "-o", "lstart=", "-p", str(pid)], check=False).stdout.strip()
+
+
+def proc_table() -> list[tuple[int, int, int, str, str]]:
+    """(pid, ppid, pgid, 상태, 명령) 목록."""
+    rows = []
+    for line in run(["ps", "-A", "-ww", "-o", "pid=,ppid=,pgid=,stat=,args="], check=False).stdout.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) >= 4 and parts[0].isdigit():
+            rows.append((int(parts[0]), int(parts[1]), int(parts[2]), parts[3], parts[4] if len(parts) > 4 else ""))
+    return rows
+
+
+def self_and_ancestors(rows: list[tuple]) -> set[int]:
+    """done 자신과 그것을 부른 셸·에이전트. 이것들은 끄지 않는다."""
+    parent = {r[0]: r[1] for r in rows}
+    pid, seen = os.getpid(), set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        pid = parent.get(pid, 0)
+    return seen
+
+
+def proc_tree(pid: int, group: bool, rows: list[tuple]) -> set[int]:
+    """그 프로세스와 자식·손자(group 이면 같은 프로세스 그룹 전부)."""
+    found = {pid} | ({r[0] for r in rows if r[2] == pid} if group else set())
+    while True:
+        more = {r[0] for r in rows if r[1] in found} - found
+        if not more:
+            return found
+        found |= more
+
+
+def alive(pids: set[int]) -> set[int]:
+    return {r[0] for r in proc_table() if r[0] in pids and not r[3].startswith("Z")}
+
+
+def stop_procs(pids: set[int]) -> set[int]:
+    """TERM 을 보내고 잠시 기다린 뒤 남은 것은 KILL. 그래도 남은 pid 를 돌려준다."""
+    for sig, wait in ((signal.SIGTERM, 5.0), (signal.SIGKILL, 2.0)):
+        for p in alive(pids):
+            try:
+                os.kill(p, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        end = time.monotonic() + wait
+        while alive(pids) and time.monotonic() < end:
+            time.sleep(0.1)
+        if not alive(pids):
+            return set()
+    return alive(pids)
+
+
+def procs_in(tdir: Path, skip: set[int], rows: list[tuple]) -> list[str]:
+    """명령에 작업 폴더 경로가 있거나, 작업 폴더 안에서 실행 중인(cwd) 프로세스."""
+    real = str(tdir.resolve())
+    found = []
+    for pid, _, _, stat, args in rows:
+        if pid in skip or stat.startswith("Z") or "task.py" in args or "task.sh" in args:
+            continue
+        try:
+            cwd = os.readlink(f"/proc/{pid}/cwd")  # Linux. 없는 OS 에서는 명령 경로로만 본다.
+        except OSError:
+            cwd = ""
+        if f"{tdir}/" in args or f"{real}/" in args or cwd == real or cwd.startswith(real + "/"):
+            found.append(f"{pid} {args}")
+    return found
+
+
+def add_launched(tdir: Path, entry: dict) -> bool:
+    meta = load_meta(tdir) or {"issues": [], "issue_skipped": False}
+    items = meta.setdefault(LAUNCHED, [])
+    if entry in items:
+        return False
+    items.append(entry)
+    save_meta(tdir, meta)
+    return True
+
+
+def drop_launched(tdir: Path, entry: dict) -> None:
+    meta = load_meta(tdir) or {}
+    meta[LAUNCHED] = [e for e in meta.get(LAUNCHED, []) if e != entry]
+    save_meta(tdir, meta)
+
+
+def cmd_run(a: argparse.Namespace) -> None:
+    tdir = task_dir(a.task)
+    cmd = a.command
+    if not cmd:
+        raise Fail("띄울 명령이 없습니다: task.sh run <작업> [--name <이름>] -- <명령...>")
+    name = re.sub(r"[^\w.-]", "_", a.name or Path(cmd[0]).name)
+    log = tdir / ".run" / f"{name}.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "ab") as out:
+        try:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                    start_new_session=True)
+        except OSError as e:
+            raise Fail(f"띄우지 못했습니다: {' '.join(cmd)}\n{e}")
+    add_launched(tdir, {"kind": "proc", "pid": proc.pid, "started": proc_started(proc.pid), "group": True,
+                        "cmd": " ".join(cmd), "log": str(log)})
+    info(f"· 띄움: pid {proc.pid} ({' '.join(cmd)}) · 로그 {log}")
+    info(f"  done 때 끕니다. 먼저 끄려면 kill -- -{proc.pid}")
+
+
+def check_track_path(tdir: Path, raw: str) -> Path | None:
+    p = Path(raw).expanduser().resolve()
+    if not p.exists():
+        raise Fail(f"없는 경로입니다: {p}")
+    if p.is_relative_to(tdir.resolve()):
+        info(f"· {p}: 작업 폴더 안이라 적지 않아도 done 때 지워집니다")
+        return None
+    root, home = CFG.root.resolve(), Path.home().resolve()
+    if root.is_relative_to(p) or home.is_relative_to(p) or \
+            any(p.is_relative_to(r) for r in root.iterdir() if (r / ".git").exists()):
+        raise Fail(f"이 경로는 done 때 지울 목록에 넣지 않습니다(프로젝트·홈 폴더 또는 원본 레포): {p}")
+    return p
+
+
+def cmd_track(a: argparse.Namespace) -> None:
+    tdir = task_dir(a.task)
+    if not (a.pid or a.path or a.cleanup):
+        raise Fail("더할 것이 없습니다: --pid <pid> / --path <경로> / --cleanup '<명령>'")
+    entries = []
+    for pid in a.pid or []:
+        started = proc_started(pid)
+        if not started:
+            raise Fail(f"없는 프로세스입니다: {pid}")
+        try:
+            group = os.getpgid(pid) == pid  # 그룹 대장일 때만 그룹째 끈다(부른 셸의 그룹을 끄지 않게)
+        except OSError:
+            group = False
+        cmd = run(["ps", "-ww", "-o", "args=", "-p", str(pid)], check=False).stdout.strip()
+        entries.append(({"kind": "proc", "pid": pid, "started": started, "group": group, "cmd": cmd}, f"프로세스 {pid} ({cmd})"))
+    for raw in a.path or []:
+        p = check_track_path(tdir, raw)
+        if p:
+            entries.append(({"kind": "path", "path": str(p)}, f"경로 {p}"))
+    for c in a.cleanup or []:
+        entries.append(({"kind": "cleanup", "cmd": c, "cwd": os.getcwd()}, f"정리 명령 {c}"))
+    for entry, label in entries:
+        info(f"· 목록에 더함: {label}" if add_launched(tdir, entry) else f"· 이미 목록에 있음: {label}")
+
+
+def clean_launched(tdir: Path) -> None:
+    """launched 목록대로 프로세스를 끄고, 목록에 없는 프로세스가 남았으면 멈추고, 정리 명령·경로를 처리한다.
+    처리한 항목은 바로 목록에서 빼므로 중간에 멈춘 뒤 다시 실행해도 이어서 한다."""
+    items = (load_meta(tdir) or {}).get(LAUNCHED, [])
+    rows = proc_table()
+    mine = self_and_ancestors(rows)
+    for e in [e for e in items if e["kind"] == "proc"]:
+        if e.get("started") and proc_started(e["pid"]) == e["started"]:
+            left = stop_procs(proc_tree(e["pid"], e.get("group", False), rows) - mine)
+            if left:
+                raise Fail(f"프로세스를 끄지 못했습니다: {sorted(left)} ({e['cmd']})")
+            info(f"· 프로세스 {e['pid']} 끔 ({e['cmd']})")
+        drop_launched(tdir, e)
+
+    stray = procs_in(tdir, mine, proc_table())
+    if stray:
+        raise Fail("작업 목록에 없는 프로세스가 이 작업 폴더에서 돕니다. 무엇인지 확인하고 끈 뒤 다시 정리하세요"
+                   "(작업에서 띄우는 것은 task.sh run 으로 띄우거나 task.sh track 으로 적습니다):\n" + "\n".join(stray))
+
+    for e in [e for e in items if e["kind"] == "cleanup"]:
+        cwd = e.get("cwd") if e.get("cwd") and Path(e["cwd"]).is_dir() else str(CFG.root)
+        proc = subprocess.run(e["cmd"], shell=True, cwd=cwd, text=True, capture_output=True)
+        if proc.returncode != 0:
+            raise Fail(f"정리 명령이 실패했습니다: {e['cmd']}\n{(proc.stderr or proc.stdout).strip()}")
+        info(f"· 정리 명령 실행: {e['cmd']}")
+        drop_launched(tdir, e)
+    for e in [e for e in items if e["kind"] == "path"]:
+        p = Path(e["path"])
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p)
+        elif p.exists() or p.is_symlink():
+            p.unlink()
+        info(f"· {p} 지움")
+        drop_launched(tdir, e)
+
+
+def close_self_later(ws: str) -> None:
+    """지금 이 워크스페이스는 바로 닫으면 done 을 부른 셸·에이전트와 함께 출력이 끊긴다.
+    부모와 떨어진 프로세스(새 세션)로 잠시 뒤 닫는다."""
+    subprocess.Popen(["sh", "-c", f'sleep {SELF_CLOSE_DELAY}; exec herdr workspace close "$1"', "sh", ws],
+                     cwd=CFG.root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
 def cmd_done(a: argparse.Namespace) -> None:
     tdir = task_dir(a.task)
     os.chdir(CFG.root)
-    procs = [l for l in run(["pgrep", "-af", "--", f"{tdir}/"], check=False).stdout.splitlines()
-             if "task.py" not in l and "task.sh" not in l and str(os.getpid()) != l.split()[0]]
-    if procs:
-        raise Fail("이 작업 폴더에서 도는 프로세스가 있습니다. 먼저 끄세요:\n" + "\n".join(procs))
 
     plan = []
     for r in task_repos(tdir):
@@ -634,6 +838,8 @@ def cmd_done(a: argparse.Namespace) -> None:
             if not merged and not a.force:
                 raise Fail(f"{r.name}: 원격에 없는 커밋 {local_only}개, 머지된 PR 없음 ({branch}). push 하거나 --force")
         plan.append((r, branch))
+
+    clean_launched(tdir)
 
     for r, branch in plan:
         main = CFG.root / r.name
@@ -648,7 +854,8 @@ def cmd_done(a: argparse.Namespace) -> None:
     ws = herdr_task_ws(a.task)
     if ws:
         if ws == os.environ.get("HERDR_WORKSPACE_ID"):
-            info(f"· herdr: 지금 이 워크스페이스({ws})라 닫지 않았습니다. 직접 닫으세요")
+            close_self_later(ws)
+            info(f"· herdr: 정리를 마쳐 {SELF_CLOSE_DELAY}초 뒤 이 워크스페이스({ws})를 닫습니다")
         else:
             run(["herdr", "workspace", "close", ws])
             info(f"· herdr: 작업 '{a.task}' 워크스페이스({ws}) 닫음")
@@ -663,12 +870,15 @@ USAGE = """\
 ./task.sh status <작업>
 ./task.sh pr     <작업> --prepare [--repo <레포>...]   본문 틀 만들기/파일 표 갱신
 ./task.sh pr     <작업> [--repo <레포>...] [--rebased] 검사 → (첫 PR 이면 커밋 합침) → push → PR 생성/갱신
+./task.sh run    <작업> [--name <이름>] -- <명령...>  백그라운드로 띄우고 작업 목록에 적기(done 때 끔)
+./task.sh track  <작업> [--pid <pid>] [--path <경로>] [--cleanup '<명령>']  이미 띄운·만든 것을 목록에 더하기
 ./task.sh done   <작업> [--force]
 
 예:
   ./task.sh new login-device api web --issue PROJ-123
   ./task.sh pr login-device --prepare   # 본문 TODO 채우기
   ./task.sh pr login-device
+  ./task.sh run login-device --name web -- npm run dev
   ./task.sh done login-device
 """
 
@@ -683,10 +893,18 @@ def main(argv: list[str]) -> int:
     s = sub.add_parser("status"); s.add_argument("task"); s.set_defaults(fn=cmd_status)
     s = sub.add_parser("pr"); s.add_argument("task"); s.add_argument("--prepare", action="store_true")
     s.add_argument("--repo", action="append"); s.add_argument("--rebased", action="store_true"); s.set_defaults(fn=cmd_pr)
+    s = sub.add_parser("run"); s.add_argument("task"); s.add_argument("--name"); s.set_defaults(fn=cmd_run)
+    s = sub.add_parser("track"); s.add_argument("task"); s.add_argument("--pid", type=int, action="append")
+    s.add_argument("--path", action="append"); s.add_argument("--cleanup", action="append"); s.set_defaults(fn=cmd_track)
     s = sub.add_parser("done"); s.add_argument("task"); s.add_argument("--force", action="store_true"); s.set_defaults(fn=cmd_done)
     if argv[:1] == ["_tag-head"]:  # tag_unpushed_commits 의 rebase --exec 전용
         return tag_head_commit()
+    command: list[str] = []
+    if argv[:1] == ["run"] and "--" in argv:  # run 의 -- 뒤는 띄울 명령 그대로
+        i = argv.index("--")
+        argv, command = argv[:i], argv[i + 1:]
     a = p.parse_args(argv)
+    a.command = command
     global CFG
     if not getattr(a, "fn", None):
         print(USAGE)
