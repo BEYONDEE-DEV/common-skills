@@ -823,6 +823,39 @@ def close_self_later(ws: str) -> None:
                      start_new_session=True)
 
 
+def remote_branch_plan(r: Path, branch: str) -> tuple[str, str, str] | None:
+    """원격 작업 브랜치를 지울지 정한다. 없으면 None, 아니면 (할 일, 원격 끝 커밋, 사유).
+    이 브랜치로 올라온 가장 최근 PR 이 머지됐고, 원격 끝이 그 PR 의 마지막 커밋과 같을 때만 지운다.
+    조회가 실패하면 멈춘다(아무것도 지우기 전)."""
+    try:
+        tip = remote_sha(r, branch)
+        if not tip:
+            return None
+        prs = gh_json(r, "pr", "list", "--head", branch, "--state", "all", "--limit", "100",
+                      "--json", "number,state,headRefOid") or []
+    except Fail as e:
+        raise Fail(f"{r.name}: 원격 브랜치 {branch} 를 지울지 확인하지 못했습니다\n{e}") from None
+    if not prs:
+        return ("keep", tip, "PR 없음")
+    pr = max(prs, key=lambda p: p["number"])
+    n = f"PR #{pr['number']}"
+    if pr["state"] == "OPEN":
+        return ("keep", tip, f"{n} 열려 있음")
+    if pr["state"] != "MERGED":
+        return ("keep", tip, f"{n} 머지 안 되고 닫힘")
+    if pr["headRefOid"] != tip:
+        return ("keep", tip, f"{n} 머지 뒤 새 커밋이 올라옴")
+    return ("delete", tip, f"{n} 머지됨")
+
+
+def delete_remote_branch(r: Path, branch: str, tip: str) -> None:
+    """원격 끝이 tip 일 때만 지운다(그사이 push 된 커밋은 지우지 않음). 실패하면 멈춘다."""
+    try:
+        git(r, "push", "--quiet", f"--force-with-lease=refs/heads/{branch}:{tip}", "origin", f":refs/heads/{branch}")
+    except Fail as e:
+        raise Fail(f"{r.name}: 원격 브랜치 {branch} 를 지우지 못했습니다. 원인을 해결하거나 GitHub 에서 지운 뒤 다시 정리하세요\n{e}") from None
+
+
 def cmd_done(a: argparse.Namespace) -> None:
     tdir = task_dir(a.task)
     os.chdir(CFG.root)
@@ -837,11 +870,24 @@ def cmd_done(a: argparse.Namespace) -> None:
             merged = gh_json(r, "pr", "list", "--head", branch, "--state", "merged", "--json", "number") or []
             if not merged and not a.force:
                 raise Fail(f"{r.name}: 원격에 없는 커밋 {local_only}개, 머지된 PR 없음 ({branch}). push 하거나 --force")
-        plan.append((r, branch))
+        plan.append((r, branch, remote_branch_plan(r, branch)))
+
+    # 원격 브랜치는 로컬 정리 전에 지운다. 실패하면 아무것도 끄거나 지우지 않은 채 멈춘다.
+    kept = []
+    for r, branch, rp in plan:
+        if not rp:
+            continue
+        what, tip, why = rp
+        if what == "delete":
+            delete_remote_branch(r, branch, tip)
+            info(f"· {r.name}: 원격 브랜치 {branch} 지움 ({why})")
+        else:
+            kept.append(r.name)
+            info(f"· {r.name}: 원격 브랜치 {branch} 남김 — {why}")
 
     clean_launched(tdir)
 
-    for r, branch in plan:
+    for r, branch, _ in plan:
         main = CFG.root / r.name
         # 서브모듈이 있는 worktree 는 git 이 --force 없이 지우지 않는다. 미커밋 변경이 없는 건 위에서 확인했다.
         force = ["--force"] if (r / ".gitmodules").exists() else []
@@ -852,7 +898,9 @@ def cmd_done(a: argparse.Namespace) -> None:
     info(f"· 폴더 {tdir} 지움")
 
     ws = herdr_task_ws(a.task)
-    if ws:
+    if ws and kept:
+        info(f"· herdr: 남긴 원격 브랜치가 있어({', '.join(kept)}) 작업 워크스페이스({ws})는 닫지 않았습니다. 확인한 뒤 닫으세요")
+    elif ws:
         if ws == os.environ.get("HERDR_WORKSPACE_ID"):
             close_self_later(ws)
             info(f"· herdr: 정리를 마쳐 {SELF_CLOSE_DELAY}초 뒤 이 워크스페이스({ws})를 닫습니다")
