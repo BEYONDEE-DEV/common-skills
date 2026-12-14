@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -322,6 +323,94 @@ class TaskTests(unittest.TestCase):
         out = self.task("done", "t1")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertFalse((self.root / "worktrees/t1").exists())
+
+    # ---------- 띄운 것 목록(run / track) 과 done ----------
+
+    def alive(self, pid: int) -> bool:
+        stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], text=True, capture_output=True).stdout.strip()
+        return bool(stat) and not stat.startswith("Z")
+
+    def launched(self, task: str = "t1") -> list[dict]:
+        return json.loads((self.root / "worktrees" / task / ".task.json").read_text()).get("launched", [])
+
+    def test_done_stops_launched_processes_and_cleans_tracked(self) -> None:
+        self.task("new", "t1", "api", "--no-issue")
+        wt = self.root / "worktrees/t1/api"
+        out = self.task("run", "t1", "--name", "srv", "--", "sh", "-c", "sleep 300 & sleep 300; wait", cwd=wt)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        run_pid = self.launched()[0]["pid"]
+        time.sleep(0.3)
+        kids = [int(p) for p in subprocess.run(["pgrep", "-P", str(run_pid)], text=True, capture_output=True).stdout.split()]
+        self.assertTrue(kids, "run 으로 띄운 명령의 자식")
+        self.assertTrue((self.root / "worktrees/t1/.run/srv.log").exists(), "로그는 작업 폴더 .run/")
+
+        # 새 세션 없이 띄운 것(ctl.sh 의 nohup … & 처럼): 그 프로세스와 자식만 끄고 부른 쪽 그룹은 건드리지 않는다
+        bg = subprocess.Popen(["sh", "-c", "sleep 300 & wait"], cwd=wt)
+        outside = self.tmp / "outside"
+        (outside / "sub").mkdir(parents=True)
+        marker = self.tmp / "cleanup-ran"
+        out = self.task("track", "t1", "--pid", str(bg.pid), "--path", str(outside), "--cleanup", f"touch {marker}")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("이미 목록에 있음", self.task("track", "t1", "--path", str(outside)).stdout)
+        self.assertNotEqual(self.task("track", "t1", "--path", str(self.root)).returncode, 0, "프로젝트 폴더는 못 넣는다")
+        self.assertEqual(len(self.launched()), 4)
+
+        out = self.task("done", "t1")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        bg.wait(timeout=5)
+        for pid in [run_pid, *kids, bg.pid]:
+            self.assertFalse(self.alive(pid), f"{pid} 가 꺼져야 한다")
+        self.assertFalse(outside.exists())
+        self.assertTrue(marker.exists())
+        self.assertFalse((self.root / "worktrees/t1").exists())
+
+    def test_done_stops_on_process_not_in_list(self) -> None:
+        self.task("new", "t1", "api", "--no-issue")
+        wt = self.root / "worktrees/t1/api"
+        stray = subprocess.Popen(["sleep", "300"], cwd=wt)  # 명령에 경로가 없어도 작업 폴더 안에서 돌면 잡는다
+        try:
+            out = self.task("done", "t1")
+            self.assertIn("목록에 없는 프로세스", out.stderr)
+            self.assertIn(str(stray.pid), out.stderr)
+            self.assertTrue(wt.exists(), "아무것도 지우지 않는다")
+            self.assertTrue(self.alive(stray.pid), "목록에 없는 것은 끄지 않는다")
+        finally:
+            stray.kill()
+            stray.wait()
+        self.assertEqual(self.task("done", "t1").returncode, 0)
+
+    def wait_labels(self, expected: list[str], seconds: float = 5) -> list[str]:
+        end = time.monotonic() + seconds
+        while self.labels() != expected and time.monotonic() < end:
+            time.sleep(0.1)
+        return self.labels()
+
+    def test_done_in_own_workspace_closes_it_after_success_only(self) -> None:
+        self.use_herdr("w1", [{"workspace_id": "w1", "label": "proj"}])
+        self.task("new", "t1", "api", "--no-issue")
+        self.assertEqual(self.labels(), ["proj", "└ t1"])
+        self.env["HERDR_WORKSPACE_ID"] = "w2"  # 이제 작업 탭에서 실행
+        api = self.root / "worktrees/t1/api"
+
+        self.commit(api, "a.txt", "local only")
+        self.assertIn("머지된 PR 없음", self.task("done", "t1").stderr)
+        (api / "x.txt").write_text("x")
+        self.assertIn("커밋 안 된 변경", self.task("done", "t1", "--force").stderr)
+        (api / "x.txt").unlink()
+        stray = subprocess.Popen(["sleep", "300"], cwd=api)
+        try:
+            self.assertIn("목록에 없는 프로세스", self.task("done", "t1", "--force").stderr)
+        finally:
+            stray.kill()
+            stray.wait()
+        time.sleep(1.5)
+        self.assertEqual(self.labels(), ["proj", "└ t1"], "멈춘 정리는 워크스페이스를 닫지 않는다")
+
+        out = self.task("done", "t1", "--force")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("초 뒤 이 워크스페이스(w2)를 닫습니다", out.stdout)
+        self.assertEqual(self.labels(), ["proj", "└ t1"], "done 이 끝난 뒤에 닫는다")
+        self.assertEqual(self.wait_labels(["proj"]), ["proj"])
 
 
 if __name__ == "__main__":
