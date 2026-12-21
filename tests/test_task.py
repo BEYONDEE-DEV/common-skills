@@ -9,10 +9,24 @@ import tempfile
 import textwrap
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "task.py"
+
+# CLI는 그대로 실행하고 YouTrack 연결만 로컬 모의 HTTP 서버로 보낸다.
+MOCK_YOUTRACK_RUNNER = """\
+import sys
+from http.client import HTTPConnection
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+import task
+task.HTTPSConnection = HTTPConnection
+sys.exit(task.main(sys.argv[2:]))
+"""
 
 # PR 을 파일(JSON)에 기록하는 가짜 gh. task.py 가 쓰는 pr list / create / edit 만 흉내 낸다.
 FAKE_GH = textwrap.dedent('''\
@@ -135,6 +149,54 @@ class TaskTests(unittest.TestCase):
         return subprocess.run([sys.executable, str(SCRIPT), *args], cwd=cwd or self.root, env=self.env,
                               text=True, capture_output=True, stdin=subprocess.DEVNULL)
 
+    def youtrack_task(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-c", MOCK_YOUTRACK_RUNNER, str(SCRIPT), *args],
+                              cwd=self.root, env=self.env, text=True, capture_output=True, timeout=20,
+                              stdin=subprocess.DEVNULL)
+
+    def mock_youtrack(self, *, with_token: bool = True) -> tuple[list, dict, Path]:
+        requests = []
+        create_reply = {"status": 201, "body": {"idReadable": "PROJ-42"}}
+
+        class YouTrackHandler(BaseHTTPRequestHandler):
+            def reply(self, status, document):
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(document).encode())
+
+            def do_GET(self):
+                requests.append(("GET", self.path, self.headers["Authorization"], None))
+                self.reply(200, {"id": "0-7"})
+
+            def do_POST(self):
+                payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append(("POST", self.path, self.headers["Authorization"], payload))
+                self.reply(create_reply["status"], create_reply["body"])
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), YouTrackHandler)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.shutdown)
+        port = server.server_port
+        (self.root / ".task.toml").write_text(CONFIG + textwrap.dedent(f'''\
+            [issue.youtrack]
+            base_url = "https://127.0.0.1:{port}/youtrack"
+            project = "PROJ"
+        '''))
+        self.env["XDG_CONFIG_HOME"] = str(self.tmp / "config")
+        token_file = self.tmp / "config/common-skills/youtrack" / f"127.0.0.1%3A{port}.token"
+        if with_token:
+            token_file.parent.mkdir(parents=True)
+            token_file.write_text("perm:mock-token\n")
+            token_file.chmod(0o600)
+        return requests, create_reply, token_file
+
     def commit(self, repo: Path, name: str, message: str) -> None:
         (repo / name).write_text(name + "\n")
         self.sh("git", "add", name, cwd=repo)
@@ -184,6 +246,99 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.task("new", "t3", "api", "--issue", "PROJ-1").returncode, 0)
         self.task("new", "t3", "api", "--issue", "PROJ-2")
         self.assertIn("t3  [PROJ-1, PROJ-2]", self.task("list").stdout)
+
+    def test_youtrack_creates_issue_once_and_links_the_pr(self) -> None:
+        requests, _, _ = self.mock_youtrack()
+        self.use_herdr("w1", [{"workspace_id": "w1", "label": "proj"}])
+        request = self.tmp / "request.txt"
+        description = "기기 로그인 추가\r\n\r\n요청 원문\n"
+        request.write_bytes(description.encode())
+        out = self.youtrack_task("new", "login-device", "--issue-title", "기기 로그인", "--issue-description-file", str(request))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("PROJ-42", out.stdout)
+        self.assertEqual(self.labels(), ["proj", "└ login-device"])
+        self.assertEqual(requests, [
+            ("GET", "/youtrack/api/admin/projects/PROJ?fields=id", "Bearer perm:mock-token", None),
+            ("POST", "/youtrack/api/issues?fields=idReadable", "Bearer perm:mock-token",
+             {"project": {"id": "0-7"}, "summary": "기기 로그인", "description": description}),
+        ])
+
+        out = self.youtrack_task("new", "login-device", "api")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(len(requests), 2)
+        task_dir = self.root / "worktrees/login-device"
+        meta = json.loads((task_dir / ".task.json").read_text())
+        self.assertEqual(meta, {"issues": ["PROJ-42"], "issue_skipped": False})
+        self.commit(task_dir / "api", "a.txt", "add a")
+        self.task("pr", "login-device", "--prepare")
+        (task_dir / ".pr/api.md").write_text(body("기기 로그인", [("a.txt", "+1 −0")]))
+        out = self.task("pr", "login-device")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        pr = self.prs()[0]
+        self.assertEqual(pr["title"], "기기 로그인 (PROJ-42)")
+        self.assertIn("[PROJ-42](https://example.youtrack.cloud/issue/PROJ-42)", pr["body"])
+        self.assertEqual(self.sh("git", "log", "-1", "--format=%s", cwd=task_dir / "api"), "add a (PROJ-42)")
+
+    def test_youtrack_respects_existing_issue_and_explicit_skip_without_token(self) -> None:
+        old = self.task("new", "old", "--no-issue")
+        self.assertEqual(old.returncode, 0, old.stderr)
+        requests, _, _ = self.mock_youtrack(with_token=False)
+        for args in [("old", "api"), ("manual", "--issue", "PROJ-5"), ("skip", "--no-issue")]:
+            out = self.youtrack_task("new", *args)
+            self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(requests, [])
+        listed = self.task("list").stdout
+        self.assertIn("manual  [PROJ-5]", listed)
+        self.assertIn("skip\n", listed)
+
+    def test_youtrack_failure_stops_before_creating_task_and_can_be_retried(self) -> None:
+        requests, reply, token_file = self.mock_youtrack()
+        self.use_herdr("w1", [{"workspace_id": "w1", "label": "proj"}])
+        token_file.chmod(0o644)
+        out = self.youtrack_task("new", "login-device", "api")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("chmod 600", out.stderr)
+        self.assertEqual(requests, [])
+        token_file.chmod(0o600)
+        reply.update(status=403, body={"error": "secret perm:mock-token"})
+        out = self.youtrack_task("new", "login-device", "api")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("HTTP 403", out.stderr)
+        self.assertNotIn("perm:mock-token", out.stderr + out.stdout)
+        self.assertFalse((self.root / "worktrees/login-device").exists())
+        self.assertFalse((self.root / "worktrees/.youtrack-login-device.pending").exists())
+        self.assertEqual(self.labels(), ["proj"])
+
+        reply.update(status=201, body={"idReadable": "PROJ-42"})
+        out = self.youtrack_task("new", "login-device", "api")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(requests[-1][3], {"project": {"id": "0-7"}, "summary": "login-device"})
+
+    def test_youtrack_does_not_repeat_an_issue_creation_with_unknown_result(self) -> None:
+        requests, reply, _ = self.mock_youtrack()
+        reply.update(status=500, body={})
+        out = self.youtrack_task("new", "login-device")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("HTTP 500", out.stderr)
+        self.assertFalse((self.root / "worktrees/login-device").exists())
+        out = self.youtrack_task("new", "login-device")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("--issue <ID>", out.stderr)
+        self.assertEqual(len(requests), 2)
+        out = self.youtrack_task("new", "login-device", "--issue", "PROJ-42")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(len(requests), 2)
+        self.assertFalse((self.root / "worktrees/.youtrack-login-device.pending").exists())
+
+    def test_youtrack_concurrent_new_commands_share_one_issue(self) -> None:
+        requests, _, _ = self.mock_youtrack()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [pool.submit(self.youtrack_task, "new", "login-device", "api") for _ in range(2)]
+            for result in results:
+                out = result.result()
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn("PROJ-42", out.stdout)
+        self.assertEqual([request[0] for request in requests], ["GET", "POST"])
 
     def test_pr_flow(self) -> None:
         self.task("new", "t1", "api", "other", "--issue", "PROJ-7")

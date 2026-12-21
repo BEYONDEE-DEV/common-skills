@@ -47,9 +47,13 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
+from contextlib import closing
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
+from urllib.parse import quote, urlsplit
 
 CONFIG_NAME = ".task.toml"
 
@@ -74,6 +78,11 @@ class Config:
         issue = data.get("issue", {})
         self.issue_url = issue.get("url", "")          # 예: https://example.youtrack.cloud/issue/{id}
         self.issue_pattern = issue.get("pattern", "")  # 예: PROJ-[0-9]+
+        self.youtrack = issue.get("youtrack")
+        if not self.issue_url and isinstance(self.youtrack, dict):
+            base_url = self.youtrack.get("base_url")
+            if isinstance(base_url, str) and base_url.strip():
+                self.issue_url = base_url.strip().rstrip("/") + "/issue/{id}"
         herdr = data.get("herdr", {})
         self.herdr_orchestrator = herdr.get("orchestrator", "")  # 새 작업을 만들 수 있는 워크스페이스 이름
         self.herdr_label = herdr.get("label", "{task}")          # 작업 워크스페이스 이름
@@ -203,24 +212,134 @@ def load_meta(tdir: Path) -> dict | None:
 
 
 def save_meta(tdir: Path, meta: dict) -> None:
-    (tdir / META_NAME).write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=tdir, delete=False) as f:
+        temp = Path(f.name)
+        try:
+            f.write(json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+            f.close()
+            temp.replace(tdir / META_NAME)
+        finally:
+            temp.unlink(missing_ok=True)
 
 
-def resolve_issues(a: argparse.Namespace, meta: dict | None) -> dict:
-    """작업에 연결할 이슈를 정한다. 처음 만드는 작업이면 --issue 나 --no-issue 중 하나가 있어야 한다
-    (터미널에서 사람이 실행하면 물어본다). [issue] 설정이 없는 프로젝트는 묻지 않는다."""
+class YouTrackRejected(Fail):
+    """YouTrack에서 생성 요청을 거절한 경우. 원인을 해결한 뒤 다시 시도할 수 있다."""
+
+
+def youtrack_json(conn: HTTPConnection, path: str, token: str, action: str, data: dict | None = None) -> dict:
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    body = None
+    if data is not None:
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    try:
+        conn.request("POST" if data is not None else "GET", path, body=body, headers=headers)
+        with conn.getresponse() as response:
+            if not 200 <= response.status < 300:
+                reason = {
+                    400: "요청 내용이나 프로젝트 필수 항목을 확인하세요",
+                    401: "토큰을 확인하세요",
+                    403: "프로젝트 접근 및 이슈 생성 권한을 확인하세요",
+                    404: "서버 주소와 프로젝트를 확인하세요",
+                    422: "요청 내용이나 프로젝트 필수 항목을 확인하세요",
+                    429: "요청 한도에 도달했습니다. 잠시 뒤 다시 시도하세요",
+                }.get(response.status)
+                if reason:
+                    raise YouTrackRejected(f"YouTrack {action} 실패 (HTTP {response.status}). {reason}")
+                raise Fail(f"YouTrack {action} 실패 (HTTP {response.status})")
+            result = json.load(response)
+    except (OSError, HTTPException, ValueError) as e:
+        raise Fail(f"YouTrack {action} 중 연결 또는 응답 오류 ({type(e).__name__})") from None
+    if not isinstance(result, dict):
+        raise Fail(f"YouTrack {action} 응답의 형식이 올바르지 않습니다")
+    return result
+
+
+def youtrack_token(host: str) -> str:
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    path = config_home / "common-skills" / "youtrack" / (quote(host, safe="") + ".token")
+    try:
+        with path.open(encoding="utf-8") as f:
+            if os.fstat(f.fileno()).st_mode & 0o077:
+                raise Fail(f"YouTrack 토큰 파일을 사용자만 읽을 수 있게 설정하세요 (chmod 600 {path})")
+            token = f.read().strip()
+    except (OSError, UnicodeError):
+        raise Fail(f"YouTrack 토큰 파일을 읽을 수 없습니다. 이 위치에 설정하세요: {path}") from None
+    if not re.fullmatch(r"[!-~]+", token):
+        raise Fail("YouTrack 토큰 파일에 유효한 토큰 한 줄을 넣으세요")
+    return token
+
+
+def check_issue_id(issue_id: str) -> None:
+    if CFG.issue_pattern and not re.fullmatch(CFG.issue_pattern, issue_id):
+        raise Fail(f"이슈 ID 형식이 아닙니다: '{issue_id}' ({CONFIG_NAME} [issue] pattern = {CFG.issue_pattern})")
+
+
+def pending_issue_message(task: str) -> str:
+    return (f"'{task}' 이슈가 이미 생성됐을 수 있습니다. YouTrack에서 확인한 뒤 "
+            "생성된 ID를 --issue <ID> 로 연결하세요. 이슈 없이 진행하려면 --no-issue 를 주세요")
+
+
+def create_youtrack_issue(a: argparse.Namespace, pending: Path) -> str:
+    config = CFG.youtrack
+    if not isinstance(config, dict) or not all(isinstance(config.get(k), str) and config[k].strip()
+                                               for k in ("base_url", "project")):
+        raise Fail(f"{CONFIG_NAME} [issue.youtrack] 에 base_url 과 project 를 설정하세요")
+    try:
+        base = urlsplit(config["base_url"].strip())
+        if (base.scheme != "https" or not base.hostname or base.username is not None
+                or base.query or base.fragment or any(c.isspace() for c in base.netloc)):
+            raise ValueError
+        port = base.port
+    except ValueError:
+        raise Fail(f"{CONFIG_NAME} [issue.youtrack] base_url 에 YouTrack HTTPS 주소를 설정하세요") from None
+    token = youtrack_token(base.netloc.lower())
+    api = base.path.rstrip("/") + "/api"
+    project = quote(config["project"].strip(), safe="")
+    data = {"summary": (a.issue_title or "").strip() or a.task}
+    if a.issue_description_file is not None:
+        try:
+            data["description"] = a.issue_description_file.read_bytes().decode("utf-8")
+        except (OSError, UnicodeError):
+            raise Fail("--issue-description-file 의 UTF-8 파일을 읽을 수 없습니다") from None
+    with closing(HTTPSConnection(base.hostname, port, timeout=10)) as conn:
+        project_id = youtrack_json(conn, f"{api}/admin/projects/{project}?fields=id", token, "프로젝트 조회").get("id")
+        if not isinstance(project_id, str) or not project_id:
+            raise Fail("YouTrack 프로젝트 조회 응답에 프로젝트 ID가 없습니다")
+        data["project"] = {"id": project_id}
+        # 생성 요청을 보낸 뒤 결과가 불확실하면 다시 POST 하지 않는다.
+        pending.touch()
+        try:
+            result = youtrack_json(conn, f"{api}/issues?fields=idReadable", token, "이슈 생성", data)
+            issue_id = result.get("idReadable")
+            if not isinstance(issue_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*-[0-9]+", issue_id):
+                raise Fail("YouTrack 생성 응답에 이슈 ID가 없습니다")
+            check_issue_id(issue_id)
+        except YouTrackRejected:
+            pending.unlink()
+            raise
+        except Fail as e:
+            raise Fail(f"{e}. {pending_issue_message(a.task)}") from None
+    return issue_id
+
+
+def resolve_issues(a: argparse.Namespace, meta: dict | None, *, is_new: bool, pending: Path | None) -> dict:
+    """명시한 이슈 결정과 기존 기록을 우선하고, 새 작업에만 YouTrack 자동 생성을 적용한다."""
     meta = meta or {"issues": [], "issue_skipped": False}
     new = [i.strip() for i in (a.issue or []) if i.strip()]
-    if not new and not a.no_issue and not (meta["issues"] or meta["issue_skipped"]) and CFG.issue_url:
-        if sys.stdin.isatty():
+    if not new and not a.no_issue and not (meta["issues"] or meta["issue_skipped"]):
+        if pending is not None and pending.exists():
+            raise Fail(pending_issue_message(a.task))
+        if pending is not None and is_new:
+            new = [create_youtrack_issue(a, pending)]
+        elif CFG.issue_url:
+            if not sys.stdin.isatty():
+                raise Fail("이 작업에 연결할 이슈를 사용자에게 물어 --issue <ID> 로 주세요. 사용자가 건너뛰자고 하면 --no-issue")
             new = input("이 작업의 이슈 ID (여러 개는 공백으로, 없으면 엔터로 건너뜀): ").split()
-        else:
-            raise Fail("이 작업에 연결할 이슈를 사용자에게 물어 --issue <ID> 로 주세요. 사용자가 건너뛰자고 하면 --no-issue")
-        if not new:
-            a.no_issue = True
+            if not new:
+                a.no_issue = True
     for i in new:
-        if CFG.issue_pattern and not re.fullmatch(CFG.issue_pattern, i):
-            raise Fail(f"이슈 ID 형식이 아닙니다: '{i}' ({CONFIG_NAME} [issue] pattern = {CFG.issue_pattern})")
+        check_issue_id(i)
         if i not in meta["issues"]:
             meta["issues"].append(i)
     meta["issue_skipped"] = not meta["issues"] and (a.no_issue or meta["issue_skipped"])
@@ -273,7 +392,27 @@ def issue_lines(meta: dict | None) -> list[str]:
 
 def cmd_new(a: argparse.Namespace) -> None:
     tdir = task_dir(a.task, must_exist=False)
-    if not tdir.is_dir():
+    if CFG.youtrack is None:
+        create_task(a, tdir)
+        return
+    # 작업 폴더를 만들기 전부터 같은 작업 이름의 생성 요청을 직렬화한다.
+    from fcntl import LOCK_EX, flock
+
+    try:
+        CFG.wt_dir.mkdir(parents=True, exist_ok=True)
+        lock = os.open(CFG.wt_dir, os.O_RDONLY)
+        try:
+            flock(lock, LOCK_EX)
+            create_task(a, tdir, CFG.wt_dir / f".youtrack-{a.task}.pending")
+        finally:
+            os.close(lock)
+    except OSError as e:
+        raise Fail(f"'{a.task}' 작업 기록을 처리하지 못했습니다 ({e.strerror})") from None
+
+
+def create_task(a: argparse.Namespace, tdir: Path, pending: Path | None = None) -> None:
+    is_new = not tdir.is_dir()
+    if is_new:
         check_orchestrator(a.task)
     repos = a.repos
     if not repos and (a.base or a.branch):
@@ -282,9 +421,11 @@ def cmd_new(a: argparse.Namespace) -> None:
         if "/" in r or not (CFG.root / r / ".git").exists():
             raise Fail(f"레포가 아닙니다: '{r}' ({CFG.root} 아래 레포 폴더 이름을 쓰세요)")
     branch = a.branch or f"{CFG.branch_prefix}{a.task}"
-    meta = resolve_issues(a, load_meta(tdir) if tdir.is_dir() else None)
+    meta = resolve_issues(a, load_meta(tdir) if not is_new else None, is_new=is_new, pending=pending)
     tdir.mkdir(parents=True, exist_ok=True)
     save_meta(tdir, meta)
+    if pending is not None:
+        pending.unlink(missing_ok=True)
     lines = issue_lines(meta)
     if lines:
         info("· 이슈: " + ", ".join(meta["issues"]) if meta["issues"] else "· 이슈: 없음(건너뜀)")
@@ -918,6 +1059,7 @@ def cmd_done(a: argparse.Namespace) -> None:
 USAGE = """\
 (프로젝트 루트의 task.sh 또는 python3 <common-skills>/scripts/task.py 로 실행. 설정은 루트의 .task.toml)
 ./task.sh new    <작업> [레포...] [--issue <ID>...|--no-issue] [--base <브랜치>] [--branch <브랜치>]
+                 [--issue-title <제목>] [--issue-description-file <UTF-8 파일>]
 ./task.sh list
 ./task.sh status <작업>
 ./task.sh pr     <작업> --prepare [--repo <레포>...]   본문 틀 만들기/파일 표 갱신
@@ -940,6 +1082,8 @@ def main(argv: list[str]) -> int:
     sub = p.add_subparsers(dest="cmd")
     s = sub.add_parser("new"); s.add_argument("task"); s.add_argument("repos", nargs="*")
     s.add_argument("--issue", action="append"); s.add_argument("--no-issue", action="store_true")
+    s.add_argument("--issue-title", help="자동 생성할 YouTrack 이슈 제목 (기본값은 작업 이름)")
+    s.add_argument("--issue-description-file", type=Path, help="자동 생성할 YouTrack 이슈 설명을 담은 UTF-8 파일")
     s.add_argument("--base"); s.add_argument("--branch"); s.set_defaults(fn=cmd_new)
     s = sub.add_parser("list"); s.set_defaults(fn=cmd_list)
     s = sub.add_parser("status"); s.add_argument("task"); s.set_defaults(fn=cmd_status)

@@ -17,7 +17,7 @@
 /common-skills:task  login-device 정리해줘                                      # done
 ```
 
-- `.task.toml` 에 `[issue]` 가 있으면 작업을 만들 때 이슈를 묻고(건너뛸 수 있음), PR 본문 맨 위 링크·PR 제목·커밋 첫 줄에 이슈 ID 를 붙입니다.
+- `[issue]` 를 설정하면 PR 본문 맨 위에 이슈 링크를 넣고 PR 제목과 커밋 첫 줄에 이슈 ID를 붙입니다. 작업 시작 시 ID를 입력하거나 YouTrack 자동 생성을 설정할 수 있습니다.
 - 첫 PR 은 작업 브랜치 커밋을 하나로 합쳐 올리고, PR 이 생긴 뒤의 수정은 새 커밋으로 그대로 올립니다.
 - PR 본문의 파일 표는 git diff 에서 만들고, 빠진 파일이나 `TODO` 가 남으면 어떤 레포도 올리지 않습니다.
 - 충돌 때문에 직접 rebase 했을 때만 `--rebased` 로 `--force-with-lease` push 합니다.
@@ -25,13 +25,52 @@
 - 작업 중 띄운 개발 서버 등은 `task.py run <작업> -- <명령>` 으로 띄우거나 `task.py track` 으로 적어 둡니다. 정리(`done`) 때 그 목록대로 끄고 지웁니다. 목록에 없는 프로세스가 작업 폴더에서 돌면 정리가 멈춥니다.
 - herdr 안에서 쓰면 작업마다 워크스페이스가 생기고 정리 때 닫힙니다(작업 탭 안에서 정리하면 다 끝난 뒤 1초 뒤에 닫힘). `.task.toml` 의 `[herdr] orchestrator` 를 정하면 새 작업은 그 워크스페이스에서만 만들어지고(작업 탭 에이전트가 작업을 늘리지 않게), `[herdr] label = "└ {task}"` 로 작업 워크스페이스가 오케스트레이터 아래처럼 보이게 할 수 있습니다.
 
+## YouTrack 이슈 자동 생성
+
+`.task.toml`에 YouTrack 서버 주소와 프로젝트 키를 추가합니다. 프로젝트 키는 `PROJ-123`에서 `PROJ`에 해당합니다. 프로젝트를 조회하고 이슈를 생성할 수 있는 계정의 YouTrack 범위 토큰을 발급합니다. [토큰 발급](https://www.jetbrains.com/help/youtrack/devportal/Manage-Permanent-Token.html)
+
+```toml
+[issue]
+url = "https://example.youtrack.cloud/issue/{id}"
+pattern = "PROJ-[0-9]+"
+
+[issue.youtrack]
+base_url = "https://example.youtrack.cloud"
+project = "PROJ"
+```
+
+로컬 Bash에서 아래 명령을 실행하고 프롬프트에 토큰을 붙여넣습니다. 파일 이름의 `example.youtrack.cloud`는 `base_url`의 호스트에 맞춥니다. 토큰은 터미널에 표시되지 않으며 같은 호스트를 쓰는 프로젝트에서 이 파일을 읽습니다. 호스트에 포트가 있으면 파일 이름에서 콜론을 `%3A`로 표기합니다.
+
+```bash
+(
+  umask 077
+  token_dir="${XDG_CONFIG_HOME:-$HOME/.config}/common-skills/youtrack"
+  token_file="$token_dir/example.youtrack.cloud.token"
+  mkdir -p "$token_dir" &&
+    IFS= read -rs -p 'YouTrack token: ' token_value &&
+    test -n "$token_value" &&
+    touch "$token_file" &&
+    chmod 600 "$token_file" &&
+    printf '%s\n' "$token_value" > "$token_file"
+  printf '\n'
+)
+```
+
+새 작업의 이슈 제목은 `--issue-title`로 줄 수 있으며 생략하면 작업 이름을 씁니다. 설명은 `--issue-description-file`로 UTF-8 파일을 전달합니다. 에이전트가 생성할 때는 요청을 요약한 제목과 요청 원문이 들어갑니다.
+
+```bash
+./task.sh new login-device api --issue-title "기기 로그인 추가" --issue-description-file request.txt
+```
+
+`--issue PROJ-123`은 기존 이슈를 연결하고, `--no-issue`는 건너뜁니다. 이미 만든 작업에 레포를 더하면 연결된 이슈를 재사용합니다. YouTrack 이슈를 만들지 못하면 작업 생성이 멈춥니다. 이슈 생성 요청 이후 응답이 끊겨 결과를 알 수 없으면 YouTrack에서 생성 여부를 확인합니다. 이슈가 있으면 `--issue <ID>`로 연결하고, 생성되지 않았음을 확인했으면 작업 폴더들이 있는 곳의 `.youtrack-<작업>.pending` 파일을 지운 뒤 다시 실행할 수 있습니다.
+
 ## herdr 에서 나눠 맡기기 (orchestrate)
 
 herdr 안(`HERDR_ENV=1`)에서만 씁니다. 일반 터미널에서는 쓰지 않고 평소처럼 직접 작업합니다.
 
 ```text
 (오케스트레이터 워크스페이스)  web 에 로그인 기기 표시 추가해줘
-  → 이슈·에이전트 종류(Claude/Codex)만 묻고
+  → 필요한 경우 이슈 ID를 묻고 에이전트 종류(Claude/Codex)를 확인
   → 서브에이전트가 레포 없이 task new + .handoff/brief.md(요청 원문·결정) + 에이전트 띄우기 + 시작 확인
   → 오케스트레이터는 바로 다음 요청을 받음. 생성에 실패했을 때만 알림
 (작업 워크스페이스)  코드를 조사해 레포를 더하고 brief 를 채운 뒤 질문. 이후 질문·결과는 이 탭에서
