@@ -23,6 +23,8 @@ Task and PR run `scripts/task.py`, which reads the project rules from `.task.tom
 
 Requirements: Python 3.11+, `git`, and an authenticated `gh` CLI.
 
+With YouTrack configured, the agent offers to set up personal field preferences the first time you choose automatic issue creation. You can also ask to review the project's current fields and change those preferences at any time. See [YouTrack personal field settings](./USAGE.ko.md#youtrack-개인-필드-설정).
+
 ## Install in Codex
 
 From a local clone:

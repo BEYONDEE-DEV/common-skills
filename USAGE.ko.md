@@ -66,6 +66,42 @@ YouTrack을 설정한 뒤 새 이슈를 만들려면 `--create-issue`를 지정�
 
 `--issue PROJ-123`은 기존 이슈를 연결하고, `--no-issue`는 건너뜁니다. 이미 만든 작업에 레포를 더하면 연결된 이슈를 재사용합니다. YouTrack 이슈를 만들지 못하면 작업 생성이 멈춥니다. 이슈 생성 요청 이후 응답이 끊겨 결과를 알 수 없으면 YouTrack에서 생성 여부를 확인합니다. 이슈가 있으면 `--issue <ID>`로 연결하고, 생성되지 않았음을 확인했으면 작업 폴더들이 있는 곳의 `.youtrack-<작업>.pending` 파일을 지운 뒤 다시 실행할 수 있습니다.
 
+## YouTrack 개인 필드 설정
+
+에이전트는 프로젝트에서 처음으로 **새 이슈 자동 생성**을 선택했을 때 현재 필드와 선택지를 읽고 개인 설정을 도와줍니다. 나중에도 “YouTrack 개인 설정 바꿔 줘”라고 요청하면 최신 선택지와 저장된 설정을 함께 확인할 수 있습니다.
+
+```bash
+./task.sh youtrack settings
+./task.sh youtrack fields
+./task.sh youtrack configure --fields-file preferences.json
+```
+
+`settings`는 저장한 설정을 표시하며 최초에는 `null`을 반환합니다. `fields`의 `options`에 선택지가 있고, `multiple`이 `true`이면 여러 개를 고를 수 있습니다. `can_be_empty`와 `conditional`은 프로젝트의 필수 여부와 조건부 표시 여부를 안내합니다. `issue_type`이 `null`인 필드는 YouTrack 기본값을 사용하세요. YouTrack 워크플로는 필드 간 조건이나 추가 필수 항목을 적용할 수 있습니다. [YouTrack 커스텀 필드 형식](https://www.jetbrains.com/help/youtrack/devportal/api-concept-custom-fields.html)
+
+`preferences.json`에는 조회 결과에 나온 필드 이름을 그대로 사용합니다. 아래의 필드 이름과 선택지 ID는 예시입니다.
+
+```json
+{
+  "Priority": {"mode": "fixed", "value": "67-2"},
+  "Assignee": {"mode": "ask"},
+  "Due Date": {"mode": "ask"},
+  "State": {"mode": "default"}
+}
+```
+
+- `fixed`는 저장한 값을 새 이슈에 적용합니다.
+- `ask`는 이슈마다 값을 물어봅니다.
+- `default` 또는 생략한 필드는 생성 요청에서 빼서 YouTrack이 기본값을 적용하도록 합니다. `{}`를 저장하면 모든 필드에 기본값을 사용합니다.
+
+선택형 필드는 `options`에서 고른 `id`를 문자열로 입력합니다. 여러 값을 받는 필드는 ID 배열을 입력합니다. 날짜는 `YYYY-MM-DD`, 날짜와 시간은 `2026-12-21T18:00:00+09:00`처럼 시간대가 포함된 ISO 8601 문자열을 입력합니다. 정수와 소수는 JSON 숫자, 기간은 분 단위 정수, 문자열과 텍스트는 JSON 문자열입니다. `configure`로 전체 설정을 저장하며 토큰과 별도로 `$XDG_CONFIG_HOME` 또는 `~/.config`의 `common-skills/youtrack/profiles/` 아래에 서버와 프로젝트별로 보관합니다.
+
+이슈 자동 생성 때는 `youtrack fields --ask`로 이번에 물을 필드만 조회할 수 있습니다. 매번 묻기로 한 각 필드의 답을 `answers.json`에 넣고 `--issue-field-values-file`로 전달합니다. 예를 들어 `{"Assignee": "1-3", "Due Date": null}`이면 담당자를 지정하고 마감일에는 이번에 한해 YouTrack 기본값을 사용합니다. 고정값과 이번 답변은 생성 전에 최신 선택지로 검증합니다.
+
+```bash
+./task.sh new login-device api --create-issue --issue-title "기기 로그인 추가" \
+  --issue-description-file request.txt --issue-field-values-file answers.json
+```
+
 ## 정리할 때 YouTrack 상태 변경
 
 `[issue.youtrack]`에 `done_state = "Done"`을 추가하고 `Done`을 YouTrack에 표시되는 상태 이름으로 바꿉니다. 상태 필드 이름이 `State`와 다르면 같은 곳에 `state_field`를 설정합니다. 토큰 계정에는 연결된 이슈의 상태를 수정할 권한이 필요합니다.
