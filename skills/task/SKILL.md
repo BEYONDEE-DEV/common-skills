@@ -20,7 +20,7 @@ python3 "<skill-dir>/../../scripts/task.py" <명령> ...
 
 | 명령 | 하는 일 |
 |---|---|
-| `new <작업> [레포...] [--issue <ID>...\|--no-issue] [--base <브랜치>] [--branch <브랜치>]` | 이슈를 작업에 저장하고, 레포마다 `<branch_prefix><작업>` 브랜치를 기준 브랜치에서 upstream 없이 만든다. 이미 있는 작업이면 빠진 레포만 더한다. 레포를 주지 않으면 작업만 만든다. herdr 안이면 작업 워크스페이스(이름은 `[herdr] label`, cwd=루트)를 만든다 |
+| `new <작업> [레포...] [--issue <ID>...\|--no-issue] [--base <브랜치>] [--branch <브랜치>]` | 이슈를 작업에 저장하고, 레포마다 `<branch_prefix><작업>` 브랜치를 기준 브랜치에서 upstream 없이 만든다. 자동 생성용 제목과 설명은 `--issue-title <제목>`과 `--issue-description-file <UTF-8 파일>`로 준다. 이미 있는 작업이면 빠진 레포만 더한다. 레포를 주지 않으면 작업만 만든다. herdr 안이면 작업 워크스페이스(이름은 `[herdr] label`, cwd=루트)를 만든다 |
 | `list` | 작업 폴더와 레포별 브랜치·미커밋 수 |
 | `status <작업>` | 레포별 앞섬/뒤처짐, 미커밋, PR 상태·충돌 여부, PR 본문 준비 상태 |
 | `run <작업> [--name <이름>] -- <명령...>` | 명령을 백그라운드(새 프로세스 그룹)로 띄우고 작업의 띄운 것 목록에 적는다. 로그는 `<작업>/.run/<이름>.log` |
@@ -28,7 +28,8 @@ python3 "<skill-dir>/../../scripts/task.py" <명령> ...
 | `done <작업> [--force]` | 머지된 작업의 원격 브랜치를 지우고, 목록대로 프로세스를 끄고 파일·정리 명령을 처리한 뒤 worktree·로컬 브랜치·폴더를 지우고 herdr 워크스페이스를 닫는다 |
 
 - 작업 이름은 소문자·숫자·`-`. 사용자가 이름을 주지 않으면 요청 내용으로 짧게 지어 확인받는다(herdr 오케스트레이터는 orchestrate 스킬대로 확인 없이 짓고 이슈를 물을 때 알린다).
-- `.task.toml` 에 `[issue]` 가 있으면 **새 작업을 만들기 전에 사용자에게 연결할 이슈 ID 를 묻는다.** 받은 ID 는 `--issue`(여러 개면 반복), 사용자가 없다거나 건너뛰자고 하면 `--no-issue`. 둘 다 없으면 `new` 가 멈춘다. 이슈를 나중에 더하려면 같은 작업 이름으로 `new <작업> <레포> --issue <ID>`.
+- `[issue.youtrack]` 이 설정된 프로젝트에서는 이슈 ID 없이 새 작업을 만들 때 **YouTrack 이슈를 자동 생성**한다. 이슈 제목은 요청을 한 줄로 요약하고 설명은 사용자 요청 원문을 UTF-8 파일로 전달한다. 제목 옵션을 생략하면 작업 이름을 쓴다. 기존 ID를 받은 경우 `--issue`(여러 개면 반복), 사용자가 명시적으로 건너뛰자고 하면 `--no-issue` 를 쓴다. 이슈 생성에 실패하면 작업 생성이 멈춘다.
+- 자동 생성 설정 없이 `[issue] url` 만 있으면 **새 작업을 만들기 전에 사용자에게 연결할 이슈 ID 를 묻는다.** 받은 ID 는 `--issue`, 사용자가 없다거나 건너뛰자고 하면 `--no-issue`. 이슈를 나중에 더하려면 같은 작업 이름으로 `new <작업> <레포> --issue <ID>`.
 - 저장한 이슈는 pr 이 PR 본문 맨 위 링크, PR 제목, 커밋 첫 줄에 붙인다.
 - `new` 는 기준 브랜치를 받아 와 GitHub 와 같은지 확인한 뒤 만든다. 같은 이름의 브랜치가 로컬이나 원격에 있으면 멈춘다(지난 작업일 수 있음) — 다른 이름을 쓴다.
 - 레포를 아직 모르면 레포 없이 만들고, 정해지면 같은 작업 이름으로 `new <작업> <레포...>` 를 불러 더한다. 이슈는 처음 정한 것이 그대로 쓰인다. `--base`·`--branch` 는 레포를 더할 때 준다.
@@ -66,6 +67,10 @@ legacy-api = "release"
 url = "https://example.youtrack.cloud/issue/{id}"
 pattern = "PROJ-[0-9]+"
 
+[issue.youtrack]
+base_url = "https://example.youtrack.cloud"
+project = "PROJ"
+
 [herdr]
 orchestrator = "my-project"
 label = "└ {task}"
@@ -80,8 +85,9 @@ codex_args = ["-m", "<모델>", "-s", "workspace-write", "--add-dir", "{root}"]
 | `reserved` | `["main"]` | 작업 이름으로 못 쓰는 이름. `*` 패턴 가능 |
 | `run_hint` | 없음 | `new` 뒤에 보여 줄 실행 안내. `{task}` 는 작업 이름 |
 | `[bases]` | 비어 있음 | 레포 폴더 이름 = 그 레포만의 기준 브랜치 |
-| `[issue] url` | 없음 | 이슈 링크 주소. `{id}` 는 이슈 ID. 있으면 `new` 때 이슈를 묻는다 |
+| `[issue] url` | 자동 생성 설정이 있으면 `base_url/issue/{id}`, 그 외 없음 | 이슈 링크 주소. `{id}` 는 이슈 ID. 자동 생성 설정 없이 이 주소가 있으면 `new` 때 이슈를 묻는다 |
 | `[issue] pattern` | 없음 | 이슈 ID 형식(정규식). 맞지 않는 ID 는 거절 |
+| `[issue.youtrack]` | 없음 | 설정하면 이슈 ID 없이 새 작업을 만들 때 자동 생성. `base_url` 은 YouTrack HTTPS 주소, `project` 는 프로젝트 키. [로컬 토큰 설정](../../USAGE.ko.md#youtrack-이슈-자동-생성)을 먼저 한다 |
 | `[herdr] orchestrator` | 없음 | herdr 안에서 새 작업을 만들 수 있는 워크스페이스 이름. 없으면 어디서나 |
 | `[herdr] label` | `"{task}"` | 작업 워크스페이스 이름. `{task}` 는 작업 이름. `└ {task}` 처럼 쓰면 사이드바에서 오케스트레이터 아래처럼 보인다(herdr 는 git worktree 가 아닌 워크스페이스를 묶지 못함) |
 | `[herdr] claude_args`·`codex_args` | `[]` | herdr 에서 에이전트를 띄울 때 붙일 인자. task.py 는 읽지 않고 orchestrate 스킬이 쓴다 |
