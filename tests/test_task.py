@@ -252,13 +252,57 @@ class TaskTests(unittest.TestCase):
         self.task("new", "t3", "api", "--issue", "PROJ-2")
         self.assertIn("t3  [PROJ-1, PROJ-2]", self.task("list").stdout)
 
+    def test_new_requires_issue_choice_without_issue_config(self) -> None:
+        (self.root / ".task.toml").write_text(CONFIG.split("[issue]", 1)[0])
+        task_dir = self.root / "worktrees/t1"
+
+        out = self.task("new", "t1", "api")
+        self.assertNotEqual(out.returncode, 0)
+        for option in ("--issue <ID>", "--no-issue", "--create-issue"):
+            self.assertIn(option, out.stderr)
+        out = self.task("new", "t1", "api", "--create-issue")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("[issue.youtrack]", out.stderr)
+        out = self.task("new", "t1", "api", "--issue", " ")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertFalse(task_dir.exists())
+
+        out = self.task("new", "t1", "api", "--no-issue")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        legacy = self.root / "worktrees/legacy"
+        legacy.mkdir()
+        out = self.task("new", "legacy", "api")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertTrue((legacy / "api/.git").exists())
+
+    def test_youtrack_requires_one_explicit_issue_choice(self) -> None:
+        requests, _, _ = self.mock_youtrack()
+        self.use_herdr("w1", [{"workspace_id": "w1", "label": "proj"}])
+        out = self.youtrack_task("new", "login-device", "api")
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertIn("새 작업의 이슈 방식을 선택하세요", out.stderr)
+        out = self.youtrack_task("new", "login-device", "api", "--issue-title", "기기 로그인")
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertIn("--create-issue 와 함께", out.stderr)
+
+        for options in (("--create-issue", "--issue", "PROJ-1"), ("--create-issue", "--no-issue"),
+                        ("--issue", "PROJ-1", "--no-issue")):
+            with self.subTest(options=options):
+                out = self.youtrack_task("new", "login-device", "api", *options)
+                self.assertEqual(out.returncode, 2, out.stderr)
+        self.assertEqual(requests, [])
+        self.assertEqual(self.labels(), ["proj"])
+        self.assertFalse((self.root / "worktrees/login-device").exists())
+        self.assertFalse((self.root / "worktrees/.youtrack-login-device.pending").exists())
+
     def test_youtrack_creates_issue_once_and_links_the_pr(self) -> None:
         requests, _, _ = self.mock_youtrack()
         self.use_herdr("w1", [{"workspace_id": "w1", "label": "proj"}])
         request = self.tmp / "request.txt"
         description = "기기 로그인 추가\r\n\r\n요청 원문\n"
         request.write_bytes(description.encode())
-        out = self.youtrack_task("new", "login-device", "--issue-title", "기기 로그인", "--issue-description-file", str(request))
+        out = self.youtrack_task("new", "login-device", "--create-issue", "--issue-title", "기기 로그인",
+                                 "--issue-description-file", str(request))
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("PROJ-42", out.stdout)
         self.assertEqual(self.labels(), ["proj", "└ login-device"])
@@ -300,13 +344,13 @@ class TaskTests(unittest.TestCase):
         requests, reply, token_file = self.mock_youtrack()
         self.use_herdr("w1", [{"workspace_id": "w1", "label": "proj"}])
         token_file.chmod(0o644)
-        out = self.youtrack_task("new", "login-device", "api")
+        out = self.youtrack_task("new", "login-device", "api", "--create-issue")
         self.assertNotEqual(out.returncode, 0)
         self.assertIn("chmod 600", out.stderr)
         self.assertEqual(requests, [])
         token_file.chmod(0o600)
         reply.update(status=403, body={"error": "secret perm:mock-token"})
-        out = self.youtrack_task("new", "login-device", "api")
+        out = self.youtrack_task("new", "login-device", "api", "--create-issue")
         self.assertNotEqual(out.returncode, 0)
         self.assertIn("HTTP 403", out.stderr)
         self.assertNotIn("perm:mock-token", out.stderr + out.stdout)
@@ -315,18 +359,18 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.labels(), ["proj"])
 
         reply.update(status=201, body={"idReadable": "PROJ-42"})
-        out = self.youtrack_task("new", "login-device", "api")
+        out = self.youtrack_task("new", "login-device", "api", "--create-issue")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(requests[-1][3], {"project": {"id": "0-7"}, "summary": "login-device"})
 
     def test_youtrack_does_not_repeat_an_issue_creation_with_unknown_result(self) -> None:
         requests, reply, _ = self.mock_youtrack()
         reply.update(status=500, body={})
-        out = self.youtrack_task("new", "login-device")
+        out = self.youtrack_task("new", "login-device", "--create-issue")
         self.assertNotEqual(out.returncode, 0)
         self.assertIn("HTTP 500", out.stderr)
         self.assertFalse((self.root / "worktrees/login-device").exists())
-        out = self.youtrack_task("new", "login-device")
+        out = self.youtrack_task("new", "login-device", "--create-issue")
         self.assertNotEqual(out.returncode, 0)
         self.assertIn("--issue <ID>", out.stderr)
         self.assertEqual(len(requests), 2)
@@ -338,7 +382,7 @@ class TaskTests(unittest.TestCase):
     def test_youtrack_concurrent_new_commands_share_one_issue(self) -> None:
         requests, _, _ = self.mock_youtrack()
         with ThreadPoolExecutor(max_workers=2) as pool:
-            results = [pool.submit(self.youtrack_task, "new", "login-device", "api") for _ in range(2)]
+            results = [pool.submit(self.youtrack_task, "new", "login-device", "api", "--create-issue") for _ in range(2)]
             for result in results:
                 out = result.result()
                 self.assertEqual(out.returncode, 0, out.stderr)

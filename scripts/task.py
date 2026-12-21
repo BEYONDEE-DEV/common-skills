@@ -29,7 +29,7 @@ reserved=["main"], run_hint 없음, [bases] 비어 있음):
     run_hint = "make run TASK={task}"
     [bases]
     legacy-api = "release"
-    [issue]                               # 있으면 new 때 이슈를 묻고 PR 본문 맨 위에 링크를 붙인다
+    [issue]                               # 연결한 이슈의 ID 형식과 PR 링크 주소를 정한다
     url = "https://example.youtrack.cloud/issue/{id}"
     pattern = "PROJ-[0-9]+"
     [herdr]                               # herdr 안에서 실행할 때만 쓴다
@@ -364,20 +364,21 @@ def update_youtrack_done_state(issue_ids: list[str]) -> None:
 
 
 def resolve_issues(a: argparse.Namespace, meta: dict | None, *, is_new: bool, pending: Path | None) -> dict:
-    """명시한 이슈 결정과 기존 기록을 우선하고, 새 작업에만 YouTrack 자동 생성을 적용한다."""
+    """새 작업에는 명시한 이슈 선택을 요구하고, 기존 작업에는 저장된 결정을 재사용한다."""
     meta = meta or {"issues": [], "issue_skipped": False}
     new = [i.strip() for i in (a.issue or []) if i.strip()]
+    if a.issue and not new:
+        raise Fail("--issue 에 기존 이슈 ID 를 주세요")
     if not new and not a.no_issue and not (meta["issues"] or meta["issue_skipped"]):
         if pending is not None and pending.exists():
             raise Fail(pending_issue_message(a.task))
-        if pending is not None and is_new:
+        if is_new:
+            if not a.create_issue:
+                raise Fail("새 작업의 이슈 방식을 선택하세요: --issue <ID> (기존 이슈 연결), "
+                           "--no-issue (이슈 없이 진행), --create-issue (새 YouTrack 이슈 생성)")
+            if pending is None:
+                raise Fail(f"--create-issue 를 쓰려면 {CONFIG_NAME} 에 [issue.youtrack] 을 설정하세요")
             new = [create_youtrack_issue(a, pending)]
-        elif CFG.issue_url:
-            if not sys.stdin.isatty():
-                raise Fail("이 작업에 연결할 이슈를 사용자에게 물어 --issue <ID> 로 주세요. 사용자가 건너뛰자고 하면 --no-issue")
-            new = input("이 작업의 이슈 ID (여러 개는 공백으로, 없으면 엔터로 건너뜀): ").split()
-            if not new:
-                a.no_issue = True
     for i in new:
         check_issue_id(i)
         if i not in meta["issues"]:
@@ -431,6 +432,8 @@ def issue_lines(meta: dict | None) -> list[str]:
 
 
 def cmd_new(a: argparse.Namespace) -> None:
+    if not a.create_issue and (a.issue_title is not None or a.issue_description_file is not None):
+        raise Fail("--issue-title·--issue-description-file 은 --create-issue 와 함께 주세요")
     tdir = task_dir(a.task, must_exist=False)
     if CFG.youtrack is None:
         create_task(a, tdir)
@@ -1107,8 +1110,9 @@ def cmd_done(a: argparse.Namespace) -> None:
 
 USAGE = """\
 (프로젝트 루트의 task.sh 또는 python3 <common-skills>/scripts/task.py 로 실행. 설정은 루트의 .task.toml)
-./task.sh new    <작업> [레포...] [--issue <ID>...|--no-issue] [--base <브랜치>] [--branch <브랜치>]
+./task.sh new    <작업> [레포...] [--issue <ID>...|--no-issue|--create-issue] [--base <브랜치>] [--branch <브랜치>]
                  [--issue-title <제목>] [--issue-description-file <UTF-8 파일>]
+                 새 작업에는 --issue, --no-issue, --create-issue 중 하나를 지정
 ./task.sh list
 ./task.sh status <작업>
 ./task.sh pr     <작업> --prepare [--repo <레포>...]   본문 틀 만들기/파일 표 갱신
@@ -1130,7 +1134,10 @@ def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="task.sh", usage=USAGE, add_help=True)
     sub = p.add_subparsers(dest="cmd")
     s = sub.add_parser("new"); s.add_argument("task"); s.add_argument("repos", nargs="*")
-    s.add_argument("--issue", action="append"); s.add_argument("--no-issue", action="store_true")
+    issue = s.add_mutually_exclusive_group()
+    issue.add_argument("--issue", action="append", metavar="ID", help="기존 이슈 연결 (여러 개면 반복)")
+    issue.add_argument("--no-issue", action="store_true", help="이슈 없이 진행")
+    issue.add_argument("--create-issue", action="store_true", help="새 작업에 YouTrack 이슈 생성")
     s.add_argument("--issue-title", help="자동 생성할 YouTrack 이슈 제목 (기본값은 작업 이름)")
     s.add_argument("--issue-description-file", type=Path, help="자동 생성할 YouTrack 이슈 설명을 담은 UTF-8 파일")
     s.add_argument("--base"); s.add_argument("--branch"); s.set_defaults(fn=cmd_new)
