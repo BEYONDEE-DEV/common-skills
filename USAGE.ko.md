@@ -32,11 +32,12 @@ herdr 안(`HERDR_ENV=1`)에서만 씁니다. 일반 터미널에서는 쓰지 �
 ```text
 (오케스트레이터 워크스페이스)  web 에 로그인 기기 표시 추가해줘
   → 이슈·에이전트 종류(Claude/Codex)만 묻고
-  → task new + .handoff/brief.md + 작업 워크스페이스에 에이전트 띄우기 + "brief 읽고 1단계부터"
-  → 시작 확인 한 번, 짧게 보고. 이후 질문·결과는 그 작업 탭에서
+  → 서브에이전트가 레포 없이 task new + .handoff/brief.md(요청 원문·결정) + 에이전트 띄우기 + 시작 확인
+  → 오케스트레이터는 바로 다음 요청을 받음. 생성에 실패했을 때만 알림
+(작업 워크스페이스)  코드를 조사해 레포를 더하고 brief 를 채운 뒤 질문. 이후 질문·결과는 이 탭에서
 (작업 워크스페이스)  리뷰는 Codex 탭으로 → herdr 새 탭에 Codex 를 띄워 맡김
 ```
 
-- 오케스트레이터는 `.task.toml` 의 `[herdr] orchestrator` 이름의 워크스페이스입니다. 범위·방식 질문, 작업 탭 내용 전달·요약, 지켜보기·알림, 직접 구현, 머지는 하지 않습니다.
+- 오케스트레이터는 `.task.toml` 의 `[herdr] orchestrator` 이름의 워크스페이스입니다. 레포 판단·코드 조사, 범위·방식 질문, 작업 탭 내용 전달·요약, 지켜보기·알림, 직접 구현, 머지는 하지 않습니다.
 - 에이전트를 띄울 때 붙일 인자(Codex 모델·샌드박스 등)는 `[herdr] claude_args`·`codex_args` 에 둡니다. 형식은 [skills/orchestrate/SKILL.md](./skills/orchestrate/SKILL.md).
 - 프로젝트 AGENTS.md 에는 "herdr 안이면 orchestrate 스킬을 먼저 읽고 따른다" 는 연결 문장만 두면 Claude 와 Codex 가 같은 규칙을 씁니다.

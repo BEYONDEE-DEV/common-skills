@@ -5,7 +5,7 @@
 <worktrees>/<작업>/<레포> worktree 를 만든다. 규칙은 .task.toml 에서 읽는다.
 
 - 브랜치는 모든 레포에서 같은 이름(<branch_prefix><작업>)이고, 레포별 기준 브랜치([bases], 없으면 default_base)에서
-  upstream 없이 만든다.
+  upstream 없이 만든다. 레포 없이 작업만 만들고 나중에 같은 이름으로 new 를 불러 더해도 된다.
 - PR 은 사람이 GitHub 에서 Rebase and merge 하는 것을 전제로 한다.
   · 첫 PR: 작업 브랜치 커밋을 하나로 합치고(squash) 일반 push.
   · PR 이 이미 있으면: 새 커밋을 그대로 일반 push(합치지 않음).
@@ -276,6 +276,8 @@ def cmd_new(a: argparse.Namespace) -> None:
     if not tdir.is_dir():
         check_orchestrator(a.task)
     repos = a.repos
+    if not repos and (a.base or a.branch):
+        raise Fail("--base·--branch 는 레포와 함께 주세요 (new <작업> <레포...>)")
     for r in repos:
         if "/" in r or not (CFG.root / r / ".git").exists():
             raise Fail(f"레포가 아닙니다: '{r}' ({CFG.root} 아래 레포 폴더 이름을 쓰세요)")
@@ -300,6 +302,8 @@ def cmd_new(a: argparse.Namespace) -> None:
             raise Fail(f"{r}: 원격에 {branch} 가 이미 있습니다(지난 작업일 수 있음). 다른 작업 이름이나 --branch 를 쓰세요")
         git(main, "worktree", "add", "--quiet", "--no-track", "-b", branch, str(path), f"origin/{base}")
         info(f"· {r}: {branch} ← origin/{base} ({sha[:9]})")
+    if not task_repos(tdir):
+        info(f"· 레포 없이 만듦 — 고치기 전에 new {a.task} <레포...> 로 더하세요")
 
     if in_herdr():
         label = herdr_task_label(a.task)
@@ -913,7 +917,7 @@ def cmd_done(a: argparse.Namespace) -> None:
 
 USAGE = """\
 (프로젝트 루트의 task.sh 또는 python3 <common-skills>/scripts/task.py 로 실행. 설정은 루트의 .task.toml)
-./task.sh new    <작업> <레포...> [--issue <ID>...|--no-issue] [--base <브랜치>] [--branch <브랜치>]
+./task.sh new    <작업> [레포...] [--issue <ID>...|--no-issue] [--base <브랜치>] [--branch <브랜치>]
 ./task.sh list
 ./task.sh status <작업>
 ./task.sh pr     <작업> --prepare [--repo <레포>...]   본문 틀 만들기/파일 표 갱신
@@ -934,7 +938,7 @@ USAGE = """\
 def main(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="task.sh", usage=USAGE, add_help=True)
     sub = p.add_subparsers(dest="cmd")
-    s = sub.add_parser("new"); s.add_argument("task"); s.add_argument("repos", nargs="+")
+    s = sub.add_parser("new"); s.add_argument("task"); s.add_argument("repos", nargs="*")
     s.add_argument("--issue", action="append"); s.add_argument("--no-issue", action="store_true")
     s.add_argument("--base"); s.add_argument("--branch"); s.set_defaults(fn=cmd_new)
     s = sub.add_parser("list"); s.set_defaults(fn=cmd_list)

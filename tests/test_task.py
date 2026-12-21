@@ -152,6 +152,23 @@ class TaskTests(unittest.TestCase):
         upstream = subprocess.run(["git", "rev-parse", "--abbrev-ref", "@{u}"], cwd=other, capture_output=True)
         self.assertNotEqual(upstream.returncode, 0)
 
+    def test_new_without_repos_then_add(self) -> None:
+        self.assertIn("--no-issue", self.task("new", "t1").stderr, "레포가 없어도 이슈는 묻는다")
+        self.assertFalse((self.root / "worktrees/t1").exists())
+        self.assertIn("레포와 함께", self.task("new", "t1", "--no-issue", "--branch", "x").stderr)
+        self.assertFalse((self.root / "worktrees/t1").exists())
+
+        out = self.task("new", "t1", "--no-issue")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("레포 없이 만듦", out.stdout)
+        self.assertIn("t1", self.task("list").stdout)
+        self.assertEqual(self.task("status", "t1").returncode, 0)
+
+        out = self.task("new", "t1", "api")
+        self.assertEqual(out.returncode, 0, "이슈는 처음 정한 대로 두고 레포만 더한다: " + out.stderr)
+        self.assertNotIn("레포 없이 만듦", out.stdout)
+        self.assertTrue((self.root / "worktrees/t1/api/.git").exists())
+
     def test_reserved_names_and_missing_config(self) -> None:
         self.assertIn("reserved", self.task("new", "slot-9", "api", "--no-issue").stderr)
         (self.root / ".task.toml").unlink()
@@ -300,6 +317,16 @@ class TaskTests(unittest.TestCase):
         self.env["HERDR_WORKSPACE_ID"] = "w1"
         self.assertEqual(self.task("done", "t3").returncode, 0)
         self.assertEqual(self.labels(), ["proj", "└ t1"])
+
+    def test_herdr_task_without_repos(self) -> None:
+        self.use_herdr("w1", [{"workspace_id": "w1", "label": "proj"}])
+        out = self.task("new", "t1", "--no-issue")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(self.labels(), ["proj", "└ t1"], "레포가 없어도 작업 워크스페이스를 만든다")
+        out = self.task("done", "t1")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse((self.root / "worktrees/t1").exists())
+        self.assertEqual(self.labels(), ["proj"])
 
     def test_done_closes_workspace_named_before_label_setting(self) -> None:
         self.use_herdr("w1", [{"workspace_id": "w1", "label": "proj"}, {"workspace_id": "w2", "label": "t1"}])
