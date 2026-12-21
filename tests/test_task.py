@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "task.py"
@@ -157,7 +158,7 @@ class TaskTests(unittest.TestCase):
                               stdin=subprocess.DEVNULL)
 
     def mock_youtrack(self, *, with_token: bool = True, state_config: str = "",
-                      state_replies: dict | None = None) -> tuple[list, dict, Path]:
+                      state_replies: dict | None = None, field_lists: dict | None = None) -> tuple[list, dict, Path]:
         requests = []
         create_reply = {"status": 201, "body": {"idReadable": "PROJ-42"}}
 
@@ -170,7 +171,15 @@ class TaskTests(unittest.TestCase):
 
             def do_GET(self):
                 requests.append(("GET", self.path, self.headers["Authorization"], None))
-                self.reply(200, {"id": "0-7"})
+                url = urlsplit(self.path)
+                key = url.path.split("/", 3)[-1]
+                if field_lists is not None and key in field_lists:
+                    query = parse_qs(url.query)
+                    start = int(query["$skip"][0])
+                    size = int(query["$top"][0])
+                    self.reply(200, field_lists[key][start:start + size])
+                else:
+                    self.reply(200, {"id": "0-7"})
 
             def do_POST(self):
                 payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -339,6 +348,110 @@ class TaskTests(unittest.TestCase):
         listed = self.task("list").stdout
         self.assertIn("manual  [PROJ-5]", listed)
         self.assertIn("skip\n", listed)
+
+    def test_youtrack_field_setup_and_answers_are_used_by_new(self) -> None:
+        def project_field(name, kind, *, bundle=None, multiple=False):
+            field = {"field": {"name": name, "fieldType": {"valueType": kind, "isMultiValue": multiple}},
+                     "canBeEmpty": True}
+            if bundle:
+                field["bundle"] = {"id": bundle}
+            return field
+
+        project_fields = [project_field("서비스", "enum", bundle="service", multiple=True),
+                          project_field("Assignee", "user", bundle="team"),
+                          project_field("Due Date", "date"), project_field("Reminder", "date and time"),
+                          project_field("State", "state", bundle="states")]
+        services = [{"id": f"s-{i}", "name": f"서비스 {i}"} for i in range(43)]
+        services.append({"id": "old", "name": "보관된 서비스", "archived": True})
+        field_lists = {
+            "admin/projects/PROJ/customFields": project_fields,
+            "admin/projects/0-7/customFields": project_fields,
+            "admin/customFieldSettings/bundles/enum/service/values": services,
+            "admin/customFieldSettings/bundles/user/team/aggregatedUsers": [
+                {"id": "1-3", "login": "jane.doe", "fullName": "Jane Doe"},
+                {"id": "1-4", "login": "inactive", "banned": True},
+            ],
+            "admin/customFieldSettings/bundles/state/states/values": [{"id": "s1", "name": "Open"}],
+        }
+        requests, _, _ = self.mock_youtrack(field_lists=field_lists)
+        out = self.youtrack_task("youtrack", "settings")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIsNone(json.loads(out.stdout))
+        self.assertEqual(requests, [])
+
+        out = self.youtrack_task("youtrack", "fields")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        fields = json.loads(out.stdout)
+        self.assertEqual(len(fields["서비스"]["options"]), 43)
+        self.assertEqual(fields["서비스"]["options"][-1], {"id": "s-42", "name": "서비스 42"})
+        self.assertEqual(fields["Assignee"]["options"], [{"id": "1-3", "login": "jane.doe", "name": "Jane Doe"}])
+        self.assertNotIn("perm:mock-token", out.stdout)
+
+        settings = self.tmp / "settings.json"
+        settings.write_text(json.dumps({"서비스": {"mode": "fixed", "value": ["s-0", "s-42"]},
+                                        "Assignee": {"mode": "ask"}, "Due Date": {"mode": "ask"},
+                                        "Reminder": {"mode": "ask"}, "State": {"mode": "default"}}), encoding="utf-8")
+        out = self.youtrack_task("youtrack", "configure", "--fields-file", str(settings))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        out = self.youtrack_task("youtrack", "settings")
+        self.assertEqual(json.loads(out.stdout), json.loads(settings.read_text(encoding="utf-8")))
+        out = self.youtrack_task("youtrack", "fields", "--ask")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(set(json.loads(out.stdout)), {"Assignee", "Due Date", "Reminder"})
+        self.assertFalse(any(method == "POST" for method, *_ in requests))
+
+        requests.clear()
+        out = self.youtrack_task("new", "field-values", "--create-issue")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("--issue-field-values-file", out.stderr)
+        self.assertEqual(requests, [])
+
+        answers = self.tmp / "answers.json"
+        answer_data = {"Assignee": "1-3", "Due Date": "2026-12-21", "Reminder": None}
+        answers.write_text(json.dumps(answer_data))
+        args = ("new", "field-values", "--create-issue", "--issue-field-values-file", str(answers))
+        services[42]["archived"] = True
+        out = self.youtrack_task(*args)
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("서비스", out.stderr)
+        self.assertFalse(any(method == "POST" for method, *_ in requests))
+        self.assertFalse((self.root / "worktrees/.youtrack-field-values.pending").exists())
+        services[42].pop("archived")
+        services[42]["name"] = "이름을 바꾼 서비스"
+
+        out = self.youtrack_task(*args)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        posts = [payload for method, _, _, payload in requests if method == "POST"]
+        self.assertEqual(posts, [{
+            "project": {"id": "0-7"}, "summary": "field-values",
+            "customFields": [
+                {"name": "서비스", "$type": "MultiEnumIssueCustomField",
+                 "value": [{"name": "서비스 0"}, {"name": "이름을 바꾼 서비스"}]},
+                {"name": "Assignee", "$type": "SingleUserIssueCustomField", "value": {"login": "jane.doe"}},
+                {"name": "Due Date", "$type": "DateIssueCustomField", "value": 1797854400000},
+            ],
+        }])
+
+    def test_youtrack_defaults_are_saved_per_project_without_contacting_server(self) -> None:
+        requests, _, _ = self.mock_youtrack(with_token=False)
+        settings = self.tmp / "settings.json"
+        settings.write_text("{}")
+        out = self.youtrack_task("youtrack", "configure", "--fields-file", str(settings))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        profiles = list((self.tmp / "config/common-skills/youtrack/profiles").glob("*/*.json"))
+        self.assertEqual(len(profiles), 1)
+        self.assertEqual(profiles[0].stat().st_mode & 0o777, 0o600)
+        out = self.youtrack_task("youtrack", "settings")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout), {})
+
+        config = self.root / ".task.toml"
+        config.write_text(config.read_text().replace('project = "PROJ"', 'project = "OTHER"'))
+        for args in (("settings",), ("fields", "--ask")):
+            out = self.youtrack_task("youtrack", *args)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(json.loads(out.stdout), None if args == ("settings",) else {})
+        self.assertEqual(requests, [])
 
     def test_youtrack_failure_stops_before_creating_task_and_can_be_retried(self) -> None:
         requests, reply, token_file = self.mock_youtrack()

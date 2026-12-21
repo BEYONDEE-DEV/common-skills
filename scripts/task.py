@@ -50,10 +50,11 @@ import sys
 import tempfile
 import time
 import tomllib
-from contextlib import closing
+from contextlib import closing, suppress
+from datetime import date, datetime, time as datetime_time, timezone
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import SplitResult, quote, urlsplit
 
 CONFIG_NAME = ".task.toml"
 
@@ -226,7 +227,8 @@ class YouTrackRejected(Fail):
     """YouTrack에서 요청을 거절한 경우. 원인을 해결한 뒤 다시 시도할 수 있다."""
 
 
-def youtrack_json(conn: HTTPConnection, path: str, token: str, action: str, data: dict | None = None) -> dict:
+def youtrack_json(conn: HTTPConnection, path: str, token: str, action: str, data: dict | None = None,
+                  *, response_type: type = dict) -> dict | list:
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
     body = None
     if data is not None:
@@ -250,14 +252,18 @@ def youtrack_json(conn: HTTPConnection, path: str, token: str, action: str, data
             result = json.load(response)
     except (OSError, HTTPException, ValueError) as e:
         raise Fail(f"YouTrack {action} 중 연결 또는 응답 오류 ({type(e).__name__})") from None
-    if not isinstance(result, dict):
+    if not isinstance(result, response_type):
         raise Fail(f"YouTrack {action} 응답의 형식이 올바르지 않습니다")
     return result
 
 
-def youtrack_token(host: str) -> str:
+def youtrack_config_dir() -> Path:
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    path = config_home / "common-skills" / "youtrack" / (quote(host, safe="") + ".token")
+    return config_home / "common-skills" / "youtrack"
+
+
+def youtrack_token(host: str) -> str:
+    path = youtrack_config_dir() / (quote(host, safe="") + ".token")
     try:
         with path.open(encoding="utf-8") as f:
             if os.fstat(f.fileno()).st_mode & 0o077:
@@ -280,38 +286,254 @@ def pending_issue_message(task: str) -> str:
             "생성된 ID를 --issue <ID> 로 연결하세요. 이슈 없이 진행하려면 --no-issue 를 주세요")
 
 
-def youtrack_connection(base_url: str) -> tuple[HTTPSConnection, str, str]:
+def youtrack_base(base_url: str) -> SplitResult:
     try:
         base = urlsplit(base_url.strip())
         if (base.scheme != "https" or not base.hostname or base.username is not None
                 or base.query or base.fragment or any(c.isspace() for c in base.netloc)):
             raise ValueError
-        port = base.port
+        _ = base.port  # 포트도 URL 검증에 포함한다.
     except ValueError:
         raise Fail(f"{CONFIG_NAME} [issue.youtrack] base_url 에 YouTrack HTTPS 주소를 설정하세요") from None
+    return base
+
+
+def youtrack_connection(base_url: str) -> tuple[HTTPSConnection, str, str]:
+    base = youtrack_base(base_url)
     token = youtrack_token(base.netloc.lower())
     api = base.path.rstrip("/") + "/api"
-    return HTTPSConnection(base.hostname, port, timeout=10), api, token
+    return HTTPSConnection(base.hostname, base.port, timeout=10), api, token
 
 
-def create_youtrack_issue(a: argparse.Namespace, pending: Path) -> str:
+def youtrack_project() -> tuple[str, str]:
     config = CFG.youtrack
     if not isinstance(config, dict) or not all(isinstance(config.get(k), str) and config[k].strip()
                                                for k in ("base_url", "project")):
         raise Fail(f"{CONFIG_NAME} [issue.youtrack] 에 base_url 과 project 를 설정하세요")
-    project = quote(config["project"].strip(), safe="")
+    return config["base_url"], config["project"].strip()
+
+
+def youtrack_settings_path(base_url: str, project: str) -> Path:
+    base = youtrack_base(base_url)
+    host = base.netloc.lower()
+    if base.port == 443:
+        host = host.rsplit(":", 1)[0]
+    server = quote(host + base.path.rstrip("/"), safe="")
+    return youtrack_config_dir() / "profiles" / f"server-{server}" / (quote(project, safe="") + ".json")
+
+
+def read_youtrack_fields_file(path: Path, *, missing_ok: bool = False) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise Fail(f"YouTrack 필드 파일이 없습니다 ({path})") from None
+    except (OSError, UnicodeError, ValueError):
+        raise Fail(f"YouTrack 필드 파일을 UTF-8 JSON으로 읽을 수 없습니다 ({path})") from None
+    if not isinstance(data, dict):
+        raise Fail(f"YouTrack 필드 파일에는 필드 이름으로 된 JSON 객체를 넣으세요 ({path})")
+    return data
+
+
+def validate_youtrack_settings(settings: dict) -> None:
+    for name, rule in settings.items():
+        if isinstance(rule, dict):
+            match rule.get("mode"):
+                case "fixed" if set(rule) == {"mode", "value"} and rule["value"] is not None:
+                    continue
+                case "ask" | "default" if set(rule) == {"mode"}:
+                    continue
+        raise Fail(f"YouTrack 필드 '{name}'의 설정을 확인하세요. fixed에는 value가 필요하고 ask와 default에는 mode만 넣으세요")
+
+
+def youtrack_collection(conn: HTTPConnection, path: str, token: str, fields: str, action: str) -> list[dict]:
+    rows = []
+    page_size = 42
+    while True:
+        url = f"{path}?fields={fields}&$top={page_size}&$skip={len(rows)}"
+        page = youtrack_json(conn, url, token, action, response_type=list)
+        if any(not isinstance(row, dict) for row in page):
+            raise Fail(f"YouTrack {action} 응답의 형식이 올바르지 않습니다")
+        rows.extend(page)
+        if len(page) < page_size:
+            return rows
+
+
+YOUTRACK_BUNDLES = {"enum": "Enum", "build": "Build", "version": "Version", "ownedField": "Owned", "user": "User"}
+YOUTRACK_SIMPLE_TYPES = {"int": "Simple", "integer": "Simple", "float": "Simple", "string": "Simple",
+                        "date and time": "Simple", "date": "Date", "period": "Period", "text": "Text"}
+
+
+def youtrack_bundle_options(conn: HTTPConnection, api: str, token: str, kind: str, bundle_id: str) -> list[dict]:
+    path = f"{api}/admin/customFieldSettings/bundles/{kind}/{quote(bundle_id, safe='')}"
+    if kind == "user":
+        users = youtrack_collection(conn, f"{path}/aggregatedUsers", token, "id,login,fullName,banned", "사용자 선택지 조회")
+        return [{"id": user["id"], "name": user.get("fullName") or user["login"], "login": user["login"]}
+                for user in users if user.get("id") and user.get("login") and not user.get("banned")]
+    values = youtrack_collection(conn, f"{path}/values", token, "id,name,archived", "필드 선택지 조회")
+    return [{"id": value["id"], "name": value["name"]}
+            for value in values if value.get("id") and value.get("name") and not value.get("archived")]
+
+
+def youtrack_project_fields(conn: HTTPConnection, api: str, token: str, project: str,
+                            names: set[str] | None = None) -> dict[str, dict]:
+    path = f"{api}/admin/projects/{quote(project, safe='')}/customFields"
+    fields = "field(name,fieldType(valueType,isMultiValue)),canBeEmpty,condition(id),bundle(id)"
+    entries = youtrack_collection(conn, path, token, fields, "프로젝트 필드 조회")
+    result = {}
+    bundles = {}
+    for entry in entries:
+        field = entry.get("field") or {}
+        name = field.get("name")
+        if not name or (names is not None and name not in names):
+            continue
+        field_type = field.get("fieldType") or {}
+        kind = field_type.get("valueType")
+        multiple = field_type.get("isMultiValue") is True
+        issue_type = None
+        options = None
+        if kind in YOUTRACK_BUNDLES or (kind == "state" and not multiple):
+            bundle_id = (entry.get("bundle") or {}).get("id")
+            if bundle_id:
+                key = (kind, bundle_id)
+                if key not in bundles:
+                    bundles[key] = youtrack_bundle_options(conn, api, token, kind, bundle_id)
+                options = bundles[key]
+                issue_type = "State" if kind == "state" else ("Multi" if multiple else "Single") + YOUTRACK_BUNDLES[kind]
+        elif not multiple:
+            issue_type = YOUTRACK_SIMPLE_TYPES.get(kind)
+        result[name] = {"type": kind, "multiple": multiple, "can_be_empty": entry.get("canBeEmpty"),
+                        "conditional": bool(entry.get("condition")), "options": options,
+                        "issue_type": f"{issue_type}IssueCustomField" if issue_type else None}
+    return result
+
+
+def youtrack_field_value(name: str, field: dict, value: object) -> object:
+    kind = field["type"]
+    if field["options"] is not None:
+        choices = value if field["multiple"] else [value]
+        options = {option["id"]: option for option in field["options"]}
+        if (isinstance(choices, list) and choices
+                and all(isinstance(choice, str) and choice in options for choice in choices)
+                and len(set(choices)) == len(choices)):
+            attr = "login" if kind == "user" else "name"
+            selected = [{attr: options[choice][attr]} for choice in choices]
+            return selected if field["multiple"] else selected[0]
+    elif kind == "string" and isinstance(value, str):
+        return value
+    elif kind == "text" and isinstance(value, str):
+        return {"text": value}
+    elif kind in {"int", "integer", "period"} and type(value) is int and -(2**31) <= value < 2**31:
+        return {"minutes": value} if kind == "period" else value
+    elif kind == "float" and type(value) in {int, float} and -sys.float_info.max <= value <= sys.float_info.max:
+        return value
+    elif kind in {"date", "date and time"} and isinstance(value, str):
+        try:
+            if kind == "date" and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+                instant = datetime.combine(date.fromisoformat(value), datetime_time(12), timezone.utc)
+                return int(instant.timestamp() * 1000)
+            if kind == "date and time":
+                instant = datetime.fromisoformat(value)
+                if instant.tzinfo is not None:
+                    return int(instant.timestamp() * 1000)
+        except (ValueError, OverflowError, OSError):
+            pass
+    raise Fail(f"YouTrack 필드 '{name}'의 값이 유효하지 않습니다. youtrack fields로 최신 선택지와 입력 형식을 확인하세요")
+
+
+def youtrack_custom_fields(fields: dict, settings: dict, answers: dict) -> list[dict]:
+    custom_fields = []
+    for name, rule in settings.items():
+        field = fields.get(name, {})
+        if not field.get("issue_type"):
+            raise Fail(f"YouTrack 필드 '{name}'의 값을 설정할 수 없습니다. youtrack fields로 현재 프로젝트 필드를 확인하세요")
+        value = rule["value"] if rule["mode"] == "fixed" else answers.get(name)
+        if value is not None:
+            custom_fields.append({"name": name, "$type": field["issue_type"], "value": youtrack_field_value(name, field, value)})
+    return custom_fields
+
+
+def cmd_youtrack(a: argparse.Namespace) -> None:
+    base_url, project = youtrack_project()
+    path = youtrack_settings_path(base_url, project)
+    if a.youtrack_cmd == "settings":
+        info(json.dumps(read_youtrack_fields_file(path, missing_ok=True), ensure_ascii=False, indent=2))
+        return
+    if a.youtrack_cmd == "fields":
+        names = None
+        if a.ask:
+            settings = read_youtrack_fields_file(path, missing_ok=True) or {}
+            validate_youtrack_settings(settings)
+            names = {name for name, rule in settings.items() if rule["mode"] == "ask"}
+        fields = {}
+        if names is None or names:
+            conn, api, token = youtrack_connection(base_url)
+            with closing(conn):
+                fields = youtrack_project_fields(conn, api, token, project, names)
+        info(json.dumps(fields, ensure_ascii=False, indent=2))
+        return
+
+    settings = read_youtrack_fields_file(a.fields_file)
+    validate_youtrack_settings(settings)
+    active = {name: rule for name, rule in settings.items() if rule["mode"] != "default"}
+    if active:
+        conn, api, token = youtrack_connection(base_url)
+        with closing(conn):
+            fields = youtrack_project_fields(conn, api, token, project, set(active))
+        youtrack_custom_fields(fields, active, {})
+    tmp_path = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            json.dump(settings, tmp, ensure_ascii=False, indent=2, allow_nan=False)
+            tmp.write("\n")
+        tmp_path.replace(path)
+    except (OSError, UnicodeError, ValueError):
+        raise Fail(f"YouTrack 개인 설정을 저장하지 못했습니다 ({path})") from None
+    finally:
+        if tmp_path is not None:
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+    info(f"· YouTrack 개인 설정 저장 ({path})")
+
+
+def create_youtrack_issue(a: argparse.Namespace, pending: Path) -> str:
+    base_url, project = youtrack_project()
     data = {"summary": (a.issue_title or "").strip() or a.task}
     if a.issue_description_file is not None:
         try:
             data["description"] = a.issue_description_file.read_bytes().decode("utf-8")
         except (OSError, UnicodeError):
             raise Fail("--issue-description-file 의 UTF-8 파일을 읽을 수 없습니다") from None
-    conn, api, token = youtrack_connection(config["base_url"])
+    profile = read_youtrack_fields_file(youtrack_settings_path(base_url, project), missing_ok=True)
+    settings = profile or {}
+    validate_youtrack_settings(settings)
+    answers = read_youtrack_fields_file(a.issue_field_values_file) if a.issue_field_values_file else {}
+    asked = {name for name, rule in settings.items() if rule["mode"] == "ask"}
+    missing = asked - answers.keys()
+    extra = answers.keys() - asked
+    if missing:
+        raise Fail(f"YouTrack 필드 답변이 필요합니다 (--issue-field-values-file): {', '.join(sorted(missing))}")
+    if extra:
+        raise Fail(f"매번 질문으로 설정된 YouTrack 필드만 답변 파일에 넣으세요: {', '.join(sorted(extra))}")
+    active = {name: rule for name, rule in settings.items() if rule["mode"] != "default"}
+    conn, api, token = youtrack_connection(base_url)
     with closing(conn):
-        project_id = youtrack_json(conn, f"{api}/admin/projects/{project}?fields=id", token, "프로젝트 조회").get("id")
+        if profile is None:
+            print("· YouTrack 개인 설정이 없습니다. youtrack fields로 선택지를 조회하고 youtrack configure로 저장할 수 있습니다.",
+                  file=sys.stderr)
+        project_path = quote(project, safe="")
+        project_id = youtrack_json(conn, f"{api}/admin/projects/{project_path}?fields=id", token, "프로젝트 조회").get("id")
         if not isinstance(project_id, str) or not project_id:
             raise Fail("YouTrack 프로젝트 조회 응답에 프로젝트 ID가 없습니다")
         data["project"] = {"id": project_id}
+        if active:
+            fields = youtrack_project_fields(conn, api, token, project_id, set(active))
+            custom_fields = youtrack_custom_fields(fields, active, answers)
+            if custom_fields:
+                data["customFields"] = custom_fields
         # 생성 요청을 보낸 뒤 결과가 불확실하면 다시 POST 하지 않는다.
         pending.touch()
         try:
@@ -432,8 +654,9 @@ def issue_lines(meta: dict | None) -> list[str]:
 
 
 def cmd_new(a: argparse.Namespace) -> None:
-    if not a.create_issue and (a.issue_title is not None or a.issue_description_file is not None):
-        raise Fail("--issue-title·--issue-description-file 은 --create-issue 와 함께 주세요")
+    if not a.create_issue and any(value is not None for value in
+                                  (a.issue_title, a.issue_description_file, a.issue_field_values_file)):
+        raise Fail("--issue-title·--issue-description-file·--issue-field-values-file 은 --create-issue 와 함께 주세요")
     tdir = task_dir(a.task, must_exist=False)
     if CFG.youtrack is None:
         create_task(a, tdir)
@@ -1111,8 +1334,11 @@ def cmd_done(a: argparse.Namespace) -> None:
 USAGE = """\
 (프로젝트 루트의 task.sh 또는 python3 <common-skills>/scripts/task.py 로 실행. 설정은 루트의 .task.toml)
 ./task.sh new    <작업> [레포...] [--issue <ID>...|--no-issue|--create-issue] [--base <브랜치>] [--branch <브랜치>]
-                 [--issue-title <제목>] [--issue-description-file <UTF-8 파일>]
+                 [--issue-title <제목>] [--issue-description-file <UTF-8 파일>] [--issue-field-values-file <JSON 파일>]
                  새 작업에는 --issue, --no-issue, --create-issue 중 하나를 지정
+./task.sh youtrack settings                           개인 설정 조회 (없으면 null)
+./task.sh youtrack fields [--ask]                     프로젝트 필드와 현재 선택지 조회
+./task.sh youtrack configure --fields-file <JSON 파일>  프로젝트의 개인 설정 저장
 ./task.sh list
 ./task.sh status <작업>
 ./task.sh pr     <작업> --prepare [--repo <레포>...]   본문 틀 만들기/파일 표 갱신
@@ -1140,7 +1366,17 @@ def main(argv: list[str]) -> int:
     issue.add_argument("--create-issue", action="store_true", help="새 작업에 YouTrack 이슈 생성")
     s.add_argument("--issue-title", help="자동 생성할 YouTrack 이슈 제목 (기본값은 작업 이름)")
     s.add_argument("--issue-description-file", type=Path, help="자동 생성할 YouTrack 이슈 설명을 담은 UTF-8 파일")
+    s.add_argument("--issue-field-values-file", type=Path, help="매번 질문으로 설정한 필드의 이번 답변을 담은 JSON 파일")
     s.add_argument("--base"); s.add_argument("--branch"); s.set_defaults(fn=cmd_new)
+    s = sub.add_parser("youtrack", help="YouTrack 프로젝트 필드와 개인 설정")
+    youtrack = s.add_subparsers(dest="youtrack_cmd", required=True)
+    youtrack.add_parser("settings").set_defaults(fn=cmd_youtrack)
+    s = youtrack.add_parser("fields")
+    s.add_argument("--ask", action="store_true", help="매번 질문으로 설정한 필드만 조회")
+    s.set_defaults(fn=cmd_youtrack)
+    s = youtrack.add_parser("configure")
+    s.add_argument("--fields-file", type=Path, required=True, help="저장할 전체 개인 설정을 담은 JSON 파일")
+    s.set_defaults(fn=cmd_youtrack)
     s = sub.add_parser("list"); s.set_defaults(fn=cmd_list)
     s = sub.add_parser("status"); s.add_argument("task"); s.set_defaults(fn=cmd_status)
     s = sub.add_parser("pr"); s.add_argument("task"); s.add_argument("--prepare", action="store_true")
