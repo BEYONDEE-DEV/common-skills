@@ -47,7 +47,8 @@ python3 "<skill-dir>/../../scripts/task.py" <명령> ...
   4. 목록에 없는 프로세스가 이 폴더에서 돌면(명령에 폴더 경로가 있거나 폴더 안에서 실행 중) 멈춘다. 목록이 샌 것이니 무엇인지 확인해 끄고, 다음부터는 `run`·`track` 으로 적는다.
   5. 목록의 정리 명령을 돌리고 파일·폴더를 지운다. 처리한 항목은 목록에서 빠지므로 중간에 멈춘 뒤 다시 실행하면 이어서 한다.
   6. worktree·로컬 브랜치·작업 폴더를 지운다.
-  7. herdr 작업 워크스페이스를 닫는다. 그 워크스페이스 안(작업 탭)에서 실행했으면 정리가 다 끝난 뒤 1초 뒤에 닫는다 — 그 탭의 에이전트도 함께 꺼진다. 2에서 남긴 원격 브랜치가 있으면 사람이 사유를 읽도록 닫지 않는다(로컬 정리는 다 한 상태).
+  7. `[issue.youtrack] done_state`가 설정되어 있고 연결된 이슈가 있으면 각 이슈의 상태를 바꾼다. 2에서 남긴 원격 브랜치가 있으면 상태 변경을 건너뛴다. 상태 변경에 실패하면 이슈 ID와 오류를 표시한다. 로컬 정리는 끝났으므로 표시된 이슈는 YouTrack에서 확인한다.
+  8. herdr 작업 워크스페이스를 닫는다. 그 워크스페이스 안(작업 탭)에서 실행했으면 마지막에 1초 기다린 뒤 닫기 요청을 보낸다. 원격 브랜치를 남겼거나 YouTrack 상태 변경에 실패했다면 사유를 읽을 수 있도록 열어 둔다.
 
 ## .task.toml
 
@@ -88,6 +89,8 @@ codex_args = ["-m", "<모델>", "-s", "workspace-write", "--add-dir", "{root}"]
 | `[issue] url` | 자동 생성 설정이 있으면 `base_url/issue/{id}`, 그 외 없음 | 이슈 링크 주소. `{id}` 는 이슈 ID. 자동 생성 설정 없이 이 주소가 있으면 `new` 때 이슈를 묻는다 |
 | `[issue] pattern` | 없음 | 이슈 ID 형식(정규식). 맞지 않는 ID 는 거절 |
 | `[issue.youtrack]` | 없음 | 설정하면 이슈 ID 없이 새 작업을 만들 때 자동 생성. `base_url` 은 YouTrack HTTPS 주소, `project` 는 프로젝트 키. [로컬 토큰 설정](../../USAGE.ko.md#youtrack-이슈-자동-생성)을 먼저 한다 |
+| `[issue.youtrack] done_state` | 없음 | 정리가 끝난 뒤 연결된 이슈에 적용할 상태 이름. 토큰 계정에 이슈 상태 수정 권한이 필요하다 |
+| `[issue.youtrack] state_field` | `"State"` | 상태 필드의 YouTrack 이름. `done_state`를 설정할 때 사용한다 |
 | `[herdr] orchestrator` | 없음 | herdr 안에서 새 작업을 만들 수 있는 워크스페이스 이름. 없으면 어디서나 |
 | `[herdr] label` | `"{task}"` | 작업 워크스페이스 이름. `{task}` 는 작업 이름. `└ {task}` 처럼 쓰면 사이드바에서 오케스트레이터 아래처럼 보인다(herdr 는 git worktree 가 아닌 워크스페이스를 묶지 못함) |
 | `[herdr] claude_args`·`codex_args` | `[]` | herdr 에서 에이전트를 띄울 때 붙일 인자. task.py 는 읽지 않고 orchestrate 스킬이 쓴다 |

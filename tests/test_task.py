@@ -71,6 +71,8 @@ FAKE_HERDR = textwrap.dedent('''\
         wid = f"w{len(data['workspaces']) + 1}"
         data["workspaces"].append({"workspace_id": wid, "label": opt("--label"), "cwd": opt("--cwd")})
     elif args[:2] == ["workspace", "close"]:
+        if os.environ.get("FAKE_HERDR_CLOSE_ERROR"):
+            sys.exit("workspace close rejected")
         data["workspaces"] = [w for w in data["workspaces"] if w["workspace_id"] != args[2]]
     json.dump(data, open(db, "w"), ensure_ascii=False)
 ''')
@@ -154,7 +156,8 @@ class TaskTests(unittest.TestCase):
                               cwd=self.root, env=self.env, text=True, capture_output=True, timeout=20,
                               stdin=subprocess.DEVNULL)
 
-    def mock_youtrack(self, *, with_token: bool = True) -> tuple[list, dict, Path]:
+    def mock_youtrack(self, *, with_token: bool = True, state_config: str = "",
+                      state_replies: dict | None = None) -> tuple[list, dict, Path]:
         requests = []
         create_reply = {"status": 201, "body": {"idReadable": "PROJ-42"}}
 
@@ -172,7 +175,9 @@ class TaskTests(unittest.TestCase):
             def do_POST(self):
                 payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 requests.append(("POST", self.path, self.headers["Authorization"], payload))
-                self.reply(create_reply["status"], create_reply["body"])
+                issue_id = self.path.partition("?")[0].rsplit("/", 1)[-1]
+                reply = (state_replies or {}).get(issue_id, create_reply)
+                self.reply(reply["status"], reply["body"])
 
             def log_message(self, *_args):
                 pass
@@ -188,7 +193,7 @@ class TaskTests(unittest.TestCase):
             [issue.youtrack]
             base_url = "https://127.0.0.1:{port}/youtrack"
             project = "PROJ"
-        '''))
+        ''') + state_config)
         self.env["XDG_CONFIG_HOME"] = str(self.tmp / "config")
         token_file = self.tmp / "config/common-skills/youtrack" / f"127.0.0.1%3A{port}.token"
         if with_token:
@@ -672,12 +677,6 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(out.returncode, 0, "원격에만 있던 커밋은 머지된 PR 로 통과한다: " + out.stderr)
         self.assertFalse((self.root / "worktrees/t1").exists())
 
-    def wait_labels(self, expected: list[str], seconds: float = 5) -> list[str]:
-        end = time.monotonic() + seconds
-        while self.labels() != expected and time.monotonic() < end:
-            time.sleep(0.1)
-        return self.labels()
-
     def test_done_in_own_workspace_closes_it_after_success_only(self) -> None:
         self.use_herdr("w1", [{"workspace_id": "w1", "label": "proj"}])
         self.task("new", "t1", "api", "--no-issue")
@@ -702,8 +701,85 @@ class TaskTests(unittest.TestCase):
         out = self.task("done", "t1", "--force")
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("초 뒤 이 워크스페이스(w2)를 닫습니다", out.stdout)
-        self.assertEqual(self.labels(), ["proj", "└ t1"], "done 이 끝난 뒤에 닫는다")
-        self.assertEqual(self.wait_labels(["proj"]), ["proj"])
+        self.assertEqual(self.labels(), ["proj"], "done 명령이 끝나기 전에 herdr에 닫기를 요청한다")
+
+    def test_done_in_own_workspace_reports_close_error(self) -> None:
+        self.use_herdr("w1", [{"workspace_id": "w1", "label": "proj"}])
+        self.assertEqual(self.task("new", "t1", "--no-issue").returncode, 0)
+        self.env.update(HERDR_WORKSPACE_ID="w2", FAKE_HERDR_CLOSE_ERROR="1")
+        out = self.task("done", "t1")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("workspace close rejected", out.stderr)
+        self.assertFalse((self.root / "worktrees/t1").exists())
+        self.assertEqual(self.labels(), ["proj", "└ t1"])
+
+    def test_done_updates_linked_youtrack_issues_after_local_cleanup(self) -> None:
+        updated = {"status": 200, "body": {"customFields": [
+            {"name": "진행 상태", "value": {"name": "배포 완료", "$type": "StateBundleElement"}}
+        ]}}
+        requests, _, _ = self.mock_youtrack(state_config='done_state = "배포 완료"\nstate_field = "진행 상태"\n',
+                                            state_replies={"PROJ-7": updated, "PROJ-42": updated})
+        self.use_herdr("w1", [{"workspace_id": "w1", "label": "proj"}])
+        out = self.youtrack_task("new", "t1", "api", "--issue", "PROJ-7", "--issue", "PROJ-42")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        wt = self.root / "worktrees/t1/api"
+        (wt / "dirty.txt").touch()
+        self.assertNotEqual(self.youtrack_task("done", "t1").returncode, 0)
+        self.assertEqual(requests, [])
+        (wt / "dirty.txt").unlink()
+
+        self.env["HERDR_WORKSPACE_ID"] = "w2"
+        out = self.youtrack_task("done", "t1")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse(wt.exists())
+        self.assertEqual(self.labels(), ["proj"])
+        data = {"customFields": [{"name": "진행 상태", "$type": "StateIssueCustomField", "value": {"name": "배포 완료"}}]}
+        self.assertEqual(requests, [
+            ("POST", f"/youtrack/api/issues/{issue_id}?fields=customFields(name,value(name))", "Bearer perm:mock-token", data)
+            for issue_id in ("PROJ-7", "PROJ-42")
+        ])
+
+    def test_done_keeps_workspace_after_youtrack_error_but_cleans_locally(self) -> None:
+        requests, _, _ = self.mock_youtrack(state_config='done_state = "Done"\n', state_replies={
+            "PROJ-7": {"status": 403, "body": {}},
+            "PROJ-42": {"status": 200, "body": {"customFields": [{"name": "State", "value": {"name": "Done"}}]}},
+            "PROJ-43": {"status": 200, "body": {"customFields": [{"name": "State", "value": {"name": "Open"}}]}},
+        })
+        self.use_herdr("w1", [{"workspace_id": "w1", "label": "proj"}])
+        out = self.youtrack_task("new", "t1", "api", "--issue", "PROJ-7", "--issue", "PROJ-42", "--issue", "PROJ-43")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.env["HERDR_WORKSPACE_ID"] = "w2"
+
+        out = self.youtrack_task("done", "t1")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("로컬 정리는 끝났습니다", out.stderr)
+        self.assertIn("PROJ-7 상태를 'Done'로 변경 실패 (HTTP 403)", out.stderr)
+        self.assertIn("PROJ-43 응답에서", out.stderr)
+        self.assertIn("PROJ-42 상태를 'Done'로 변경", out.stdout)
+        self.assertEqual(len(requests), 3)
+        self.assertFalse((self.root / "worktrees/t1").exists())
+        self.assertEqual(self.labels(), ["proj", "└ t1"])
+
+    def test_done_skips_youtrack_without_state_or_linked_issues_or_when_remote_kept(self) -> None:
+        requests, _, _ = self.mock_youtrack(with_token=False)
+        out = self.youtrack_task("new", "linked", "--issue", "PROJ-7")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        out = self.youtrack_task("done", "linked")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        with (self.root / ".task.toml").open("a") as config:
+            config.write('done_state = "Done"\n')
+        wt, _ = self.pushed_task()
+        out = self.youtrack_task("new", "t1", "api", "--issue", "PROJ-7")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        out = self.youtrack_task("done", "t1")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("남김", out.stdout)
+        self.assertFalse(wt.exists())
+        out = self.youtrack_task("new", "unlinked", "--no-issue")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        out = self.youtrack_task("done", "unlinked")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(requests, [])
 
 
 if __name__ == "__main__":
