@@ -10,14 +10,16 @@
 ## 흐름
 
 ```text
-/common-skills:task  api, web 으로 login-device 작업 만들어줘 (이슈 PROJ-123)    # new --issue
+/common-skills:task  api, web 으로 login-device 작업 만들어줘
+  → 이슈 방식 선택 (a1. 기존 번호 연결 / a2. 이슈 없이 진행 / a3. 새 이슈 자동 생성)
 /common-skills:task  login-device 상태                                         # status
 /common-skills:pr    login-device PR 올려줘                                     # pr --prepare → 본문 → pr
 (사람이 GitHub 에서 Rebase and merge)
 /common-skills:task  login-device 정리해줘                                      # done
 ```
 
-- `[issue]` 를 설정하면 PR 본문 맨 위에 이슈 링크를 넣고 PR 제목과 커밋 첫 줄에 이슈 ID를 붙입니다. 작업 시작 시 ID를 입력하거나 YouTrack 자동 생성을 설정할 수 있습니다.
+- 새 작업은 이슈 설정 유무와 관계없이 이슈 방식을 선택합니다. 터미널이나 스크립트에서는 `--issue PROJ-123`, `--no-issue`, `--create-issue` 중 하나를 명시합니다. 기존 작업에 레포를 더할 때는 저장된 선택을 사용합니다.
+- `[issue]` 로 이슈 링크 주소를 설정하면 PR 본문 맨 위에 링크를 넣습니다. 연결된 이슈 ID는 PR 제목과 커밋 첫 줄에 붙입니다.
 - 첫 PR 은 작업 브랜치 커밋을 하나로 합쳐 올리고, PR 이 생긴 뒤의 수정은 새 커밋으로 그대로 올립니다.
 - PR 본문의 파일 표는 git diff 에서 만들고, 빠진 파일이나 `TODO` 가 남으면 어떤 레포도 올리지 않습니다.
 - 충돌 때문에 직접 rebase 했을 때만 `--rebased` 로 `--force-with-lease` push 합니다.
@@ -56,10 +58,10 @@ project = "PROJ"
 )
 ```
 
-새 작업의 이슈 제목은 `--issue-title`로 줄 수 있으며 생략하면 작업 이름을 씁니다. 설명은 `--issue-description-file`로 UTF-8 파일을 전달합니다. 에이전트가 생성할 때는 요청을 요약한 제목과 요청 원문이 들어갑니다.
+YouTrack을 설정한 뒤 새 이슈를 만들려면 `--create-issue`를 지정합니다. 이슈 제목은 `--issue-title`로 줄 수 있으며 생략하면 작업 이름을 씁니다. 설명은 `--issue-description-file`로 UTF-8 파일을 전달합니다. 에이전트는 사용자가 자동 생성을 선택한 뒤 요청을 요약한 제목과 요청 원문을 전달합니다.
 
 ```bash
-./task.sh new login-device api --issue-title "기기 로그인 추가" --issue-description-file request.txt
+./task.sh new login-device api --create-issue --issue-title "기기 로그인 추가" --issue-description-file request.txt
 ```
 
 `--issue PROJ-123`은 기존 이슈를 연결하고, `--no-issue`는 건너뜁니다. 이미 만든 작업에 레포를 더하면 연결된 이슈를 재사용합니다. YouTrack 이슈를 만들지 못하면 작업 생성이 멈춥니다. 이슈 생성 요청 이후 응답이 끊겨 결과를 알 수 없으면 YouTrack에서 생성 여부를 확인합니다. 이슈가 있으면 `--issue <ID>`로 연결하고, 생성되지 않았음을 확인했으면 작업 폴더들이 있는 곳의 `.youtrack-<작업>.pending` 파일을 지운 뒤 다시 실행할 수 있습니다.
@@ -76,7 +78,7 @@ herdr 안(`HERDR_ENV=1`)에서만 씁니다. 일반 터미널에서는 쓰지 �
 
 ```text
 (오케스트레이터 워크스페이스)  web 에 로그인 기기 표시 추가해줘
-  → 필요한 경우 이슈 ID를 묻고 에이전트 종류(Claude/Codex)를 확인
+  → 이슈 연결 방식과 에이전트 종류(Claude/Codex)를 묻고 답을 기다림
   → 서브에이전트가 레포 없이 task new + .handoff/brief.md(요청 원문·결정) + 에이전트 띄우기 + 시작 확인
   → 오케스트레이터는 바로 다음 요청을 받음. 생성에 실패했을 때만 알림
 (작업 워크스페이스)  코드를 조사해 레포를 더하고 brief 를 채운 뒤 질문. 이후 질문·결과는 이 탭에서
