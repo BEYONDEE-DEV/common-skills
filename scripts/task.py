@@ -17,7 +17,7 @@
 - done 은 잃을 커밋이 없을 때만 지운다: 미커밋 변경이 없고, (원격에 없는 커밋이 없거나 || 머지된 PR 이 있거나).
   그다음 launched 목록의 프로세스를 끄고, 목록에 없는 프로세스가 작업 폴더에서 돌면 멈춘다. 목록의 정리 명령·파일을 처리하고 지운다.
 - herdr 안에서 실행하면 작업 워크스페이스를 만들고(이름은 [herdr] label, cwd 는 프로젝트 루트) done 때 닫는다.
-  done 을 그 작업 워크스페이스 안에서 실행했으면 정리가 다 끝난 뒤 떨어진 프로세스로 잠시 뒤 닫는다.
+  done 을 그 작업 워크스페이스 안에서 실행했으면 마지막 단계에서 잠시 기다린 뒤 닫는다.
   [herdr] orchestrator 가 있으면 새 작업은 그 이름의 워크스페이스에서만 만든다(작업 탭 에이전트가 작업을 늘리지 않게).
 
 .task.toml 예 (키를 빼면 기본값: worktrees="worktrees", branch_prefix="feature-", default_base="dev",
@@ -223,7 +223,7 @@ def save_meta(tdir: Path, meta: dict) -> None:
 
 
 class YouTrackRejected(Fail):
-    """YouTrack에서 생성 요청을 거절한 경우. 원인을 해결한 뒤 다시 시도할 수 있다."""
+    """YouTrack에서 요청을 거절한 경우. 원인을 해결한 뒤 다시 시도할 수 있다."""
 
 
 def youtrack_json(conn: HTTPConnection, path: str, token: str, action: str, data: dict | None = None) -> dict:
@@ -239,7 +239,7 @@ def youtrack_json(conn: HTTPConnection, path: str, token: str, action: str, data
                 reason = {
                     400: "요청 내용이나 프로젝트 필수 항목을 확인하세요",
                     401: "토큰을 확인하세요",
-                    403: "프로젝트 접근 및 이슈 생성 권한을 확인하세요",
+                    403: "프로젝트 접근 및 요청에 필요한 이슈 권한을 확인하세요",
                     404: "서버 주소와 프로젝트를 확인하세요",
                     422: "요청 내용이나 프로젝트 필수 항목을 확인하세요",
                     429: "요청 한도에 도달했습니다. 잠시 뒤 다시 시도하세요",
@@ -280,13 +280,9 @@ def pending_issue_message(task: str) -> str:
             "생성된 ID를 --issue <ID> 로 연결하세요. 이슈 없이 진행하려면 --no-issue 를 주세요")
 
 
-def create_youtrack_issue(a: argparse.Namespace, pending: Path) -> str:
-    config = CFG.youtrack
-    if not isinstance(config, dict) or not all(isinstance(config.get(k), str) and config[k].strip()
-                                               for k in ("base_url", "project")):
-        raise Fail(f"{CONFIG_NAME} [issue.youtrack] 에 base_url 과 project 를 설정하세요")
+def youtrack_connection(base_url: str) -> tuple[HTTPSConnection, str, str]:
     try:
-        base = urlsplit(config["base_url"].strip())
+        base = urlsplit(base_url.strip())
         if (base.scheme != "https" or not base.hostname or base.username is not None
                 or base.query or base.fragment or any(c.isspace() for c in base.netloc)):
             raise ValueError
@@ -295,6 +291,14 @@ def create_youtrack_issue(a: argparse.Namespace, pending: Path) -> str:
         raise Fail(f"{CONFIG_NAME} [issue.youtrack] base_url 에 YouTrack HTTPS 주소를 설정하세요") from None
     token = youtrack_token(base.netloc.lower())
     api = base.path.rstrip("/") + "/api"
+    return HTTPSConnection(base.hostname, port, timeout=10), api, token
+
+
+def create_youtrack_issue(a: argparse.Namespace, pending: Path) -> str:
+    config = CFG.youtrack
+    if not isinstance(config, dict) or not all(isinstance(config.get(k), str) and config[k].strip()
+                                               for k in ("base_url", "project")):
+        raise Fail(f"{CONFIG_NAME} [issue.youtrack] 에 base_url 과 project 를 설정하세요")
     project = quote(config["project"].strip(), safe="")
     data = {"summary": (a.issue_title or "").strip() or a.task}
     if a.issue_description_file is not None:
@@ -302,7 +306,8 @@ def create_youtrack_issue(a: argparse.Namespace, pending: Path) -> str:
             data["description"] = a.issue_description_file.read_bytes().decode("utf-8")
         except (OSError, UnicodeError):
             raise Fail("--issue-description-file 의 UTF-8 파일을 읽을 수 없습니다") from None
-    with closing(HTTPSConnection(base.hostname, port, timeout=10)) as conn:
+    conn, api, token = youtrack_connection(config["base_url"])
+    with closing(conn):
         project_id = youtrack_json(conn, f"{api}/admin/projects/{project}?fields=id", token, "프로젝트 조회").get("id")
         if not isinstance(project_id, str) or not project_id:
             raise Fail("YouTrack 프로젝트 조회 응답에 프로젝트 ID가 없습니다")
@@ -321,6 +326,41 @@ def create_youtrack_issue(a: argparse.Namespace, pending: Path) -> str:
         except Fail as e:
             raise Fail(f"{e}. {pending_issue_message(a.task)}") from None
     return issue_id
+
+
+def update_youtrack_done_state(issue_ids: list[str]) -> None:
+    config = CFG.youtrack
+    if not issue_ids or not isinstance(config, dict) or "done_state" not in config:
+        return
+    state = config["done_state"]
+    field_name = config.get("state_field", "State")
+    base_url = config.get("base_url")
+    if not all(isinstance(value, str) and value.strip() for value in (state, field_name, base_url)):
+        raise Fail(f"{CONFIG_NAME} [issue.youtrack] 의 base_url, done_state, state_field 설정을 확인하세요")
+    state = state.strip()
+    field_name = field_name.strip()
+    data = {"customFields": [{"name": field_name, "$type": "StateIssueCustomField", "value": {"name": state}}]}
+    conn, api, token = youtrack_connection(base_url)
+    failures = []
+    with closing(conn):
+        for issue_id in issue_ids:
+            path = f"{api}/issues/{quote(issue_id, safe='')}?fields=customFields(name,value(name))"
+            try:
+                result = youtrack_json(conn, path, token, f"{issue_id} 상태를 '{state}'로 변경", data)
+                fields = result.get("customFields")
+                value = None
+                if isinstance(fields, list):
+                    value = next((field.get("value") for field in fields
+                                  if isinstance(field, dict) and field.get("name") == field_name), None)
+                if not isinstance(value, dict) or value.get("name") != state:
+                    raise Fail(f"YouTrack {issue_id} 응답에서 '{field_name}' 상태가 '{state}'인지 확인할 수 없습니다")
+            except Fail as e:
+                conn.close()  # 연결이 끊긴 경우에도 다음 이슈 요청은 새 연결로 보낸다.
+                failures.append(str(e))
+            else:
+                info(f"· YouTrack: {issue_id} 상태를 '{state}'로 변경")
+    if failures:
+        raise Fail("\n".join(failures))
 
 
 def resolve_issues(a: argparse.Namespace, meta: dict | None, *, is_new: bool, pending: Path | None) -> dict:
@@ -774,7 +814,7 @@ def cmd_pr(a: argparse.Namespace) -> None:
 #   {"kind": "cleanup", "cmd": "docker rm -f x", "cwd": "/abs/dir"}
 
 LAUNCHED = "launched"
-SELF_CLOSE_DELAY = 1  # 자기 워크스페이스를 닫기 전 기다리는 초. done 명령이 먼저 끝나게 하는 만큼만.
+SELF_CLOSE_DELAY = 1  # 정리 출력을 남긴 뒤 자기 워크스페이스를 닫기까지 기다리는 초.
 
 
 def proc_started(pid: int) -> str:
@@ -960,14 +1000,6 @@ def clean_launched(tdir: Path) -> None:
         drop_launched(tdir, e)
 
 
-def close_self_later(ws: str) -> None:
-    """지금 이 워크스페이스는 바로 닫으면 done 을 부른 셸·에이전트와 함께 출력이 끊긴다.
-    부모와 떨어진 프로세스(새 세션)로 잠시 뒤 닫는다."""
-    subprocess.Popen(["sh", "-c", f'sleep {SELF_CLOSE_DELAY}; exec herdr workspace close "$1"', "sh", ws],
-                     cwd=CFG.root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
-
-
 def remote_branch_plan(r: Path, branch: str) -> tuple[str, str, str] | None:
     """원격 작업 브랜치를 지울지 정한다. 없으면 None, 아니면 (할 일, 원격 끝 커밋, 사유).
     이 브랜치로 올라온 가장 최근 PR 이 머지됐고, 원격 끝이 그 PR 의 마지막 커밋과 같을 때만 지운다.
@@ -1004,6 +1036,7 @@ def delete_remote_branch(r: Path, branch: str, tip: str) -> None:
 def cmd_done(a: argparse.Namespace) -> None:
     tdir = task_dir(a.task)
     os.chdir(CFG.root)
+    issue_ids = (load_meta(tdir) or {}).get("issues", [])
 
     plan = []
     for r in task_repos(tdir):
@@ -1043,14 +1076,30 @@ def cmd_done(a: argparse.Namespace) -> None:
     info(f"· 폴더 {tdir} 지움")
 
     ws = herdr_task_ws(a.task)
-    if ws and kept:
-        info(f"· herdr: 남긴 원격 브랜치가 있어({', '.join(kept)}) 작업 워크스페이스({ws})는 닫지 않았습니다. 확인한 뒤 닫으세요")
-    elif ws:
-        if ws == os.environ.get("HERDR_WORKSPACE_ID"):
-            close_self_later(ws)
+    if kept:
+        if ws:
+            info(f"· herdr: 남긴 원격 브랜치가 있어({', '.join(kept)}) 작업 워크스페이스({ws})는 닫지 않았습니다. 확인한 뒤 닫으세요")
+        return
+
+    try:
+        update_youtrack_done_state(issue_ids)
+    except Fail as e:
+        message = f"로컬 정리는 끝났습니다. YouTrack 상태 변경 결과를 확인하세요 ({', '.join(issue_ids)})."
+        if ws:
+            message += f" 작업 워크스페이스({ws})에서 오류를 확인한 뒤 닫으세요."
+        raise Fail(f"{message}\n{e}") from None
+
+    if ws:
+        closing_self = ws == os.environ.get("HERDR_WORKSPACE_ID")
+        if closing_self:
             info(f"· herdr: 정리를 마쳐 {SELF_CLOSE_DELAY}초 뒤 이 워크스페이스({ws})를 닫습니다")
-        else:
+            # 명령 종료와 함께 백그라운드 작업을 정리하는 실행기에서도 닫기 요청을 보낸다.
+            time.sleep(SELF_CLOSE_DELAY)
+        try:
             run(["herdr", "workspace", "close", ws])
+        except Fail as e:
+            raise Fail(f"로컬 정리는 끝났습니다. herdr 작업 워크스페이스({ws}) 닫기 실패\n{e}") from None
+        if not closing_self:
             info(f"· herdr: 작업 '{a.task}' 워크스페이스({ws}) 닫음")
 
 
