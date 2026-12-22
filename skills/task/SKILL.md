@@ -48,7 +48,7 @@ python3 "<skill-dir>/../../scripts/task.py" <명령> ...
   5. 목록의 정리 명령을 돌리고 파일·폴더를 지운다. 처리한 항목은 목록에서 빠지므로 중간에 멈춘 뒤 다시 실행하면 이어서 한다.
   6. worktree·로컬 브랜치·작업 폴더를 지운다.
   7. `[issue.youtrack] done_state`가 설정되어 있고 연결된 이슈가 있으면 각 이슈의 상태를 바꾼다. 2에서 남긴 원격 브랜치가 있으면 상태 변경을 건너뛴다. 상태 변경에 실패하면 이슈 ID와 오류를 표시한다. 로컬 정리는 끝났으므로 표시된 이슈는 YouTrack에서 확인한다.
-  8. herdr·Ovis 작업 워크스페이스를 닫는다. Ovis 는 `agent` 가 만들어 `.task.json` 에 적은 것만 닫는다. 그 워크스페이스 안(작업 탭)에서 실행했으면 마지막에 1초 기다린 뒤 닫기 요청을 보낸다. 원격 브랜치를 남겼거나 YouTrack 상태 변경에 실패했다면 사유를 읽을 수 있도록 열어 둔다.
+  8. herdr·Ovis 작업 워크스페이스를 닫는다. Ovis 는 `agent` 가 만들어 `.task.json` 에 적은 것만 닫는다. Ovis 메뉴에 worktree 삭제 항목이 보여도 정리는 `done` 으로만 한다. 그 워크스페이스 안(작업 탭)에서 실행했으면 마지막에 1초 기다린 뒤 닫기 요청을 보낸다. 원격 브랜치를 남겼거나 YouTrack 상태 변경에 실패했다면 사유를 읽을 수 있도록 열어 둔다.
 
 ## 이슈 연결 방식
 
@@ -85,7 +85,7 @@ project = "PROJ"
 
 [herdr]
 orchestrator = "my-project"
-label = "└ {task}"
+label = "{task}"
 codex_args = ["-m", "<모델>", "-s", "workspace-write", "--add-dir", "{root}"]
 ```
 
@@ -103,7 +103,7 @@ codex_args = ["-m", "<모델>", "-s", "workspace-write", "--add-dir", "{root}"]
 | `[issue.youtrack] done_state` | 없음 | 정리가 끝난 뒤 연결된 이슈에 적용할 상태 이름. 토큰 계정에 이슈 상태 수정 권한이 필요하다 |
 | `[issue.youtrack] state_field` | `"State"` | 상태 필드의 YouTrack 이름. `done_state`를 설정할 때 사용한다 |
 | `[herdr] orchestrator` | 없음 | herdr·Ovis 안에서 새 작업을 만들 수 있는 워크스페이스 이름. 없으면 어디서나 |
-| `[herdr] label` | `"{task}"` | 작업 워크스페이스 이름. `{task}` 는 작업 이름. `└ {task}` 처럼 쓰면 사이드바에서 오케스트레이터 아래처럼 보인다(herdr 는 git worktree 가 아닌 워크스페이스를 묶지 못함) |
+| `[herdr] label` | `"{task}"` | 작업 워크스페이스 이름. `{task}` 는 작업 이름. Ovis 에서는 `orchestrator` 아래로 자동으로 묶인다(Ovis 의 공식 기능이 아니라 버전에 따라 안 될 수 있고, 그때는 나란히 보인다). herdr 는 묶지 못하므로 `└ {task}` 처럼 써서 아래처럼 보이게 할 수 있다 |
 | `[herdr] claude_args`·`codex_args` | `[]` | 에이전트를 띄울 때 붙일 인자. Ovis 에서는 `agent` 명령이, herdr 에서는 orchestrate 스킬이 쓴다 |
 
 필요: Python 3.11+, `git`, 인증된 `gh`.
