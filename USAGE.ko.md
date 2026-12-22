@@ -18,7 +18,7 @@
 /common-skills:task  login-device 정리해줘                                      # done
 ```
 
-- 새 작업은 이슈 설정 유무와 관계없이 이슈 방식을 선택합니다. 터미널이나 스크립트에서는 `--issue PROJ-123`, `--no-issue`, `--create-issue` 중 하나를 명시합니다. 기존 작업에 레포를 더할 때는 저장된 선택을 사용합니다.
+- 이슈 방식 선택 규칙은 [task 스킬](./skills/task/SKILL.md#이슈-연결-방식)에 있습니다. 터미널이나 스크립트에서는 `--issue PROJ-123`, `--no-issue`, `--create-issue` 중 하나를 명시합니다. 기존 작업에 레포를 더할 때는 저장된 선택을 사용합니다.
 - `[issue]` 로 이슈 링크 주소를 설정하면 PR 본문 맨 위에 링크를 넣습니다. 연결된 이슈 ID는 PR 제목과 커밋 첫 줄에 붙입니다.
 - 첫 PR 은 작업 브랜치 커밋을 하나로 합쳐 올리고, PR 이 생긴 뒤의 수정은 새 커밋으로 그대로 올립니다.
 - PR 본문의 파일 표는 git diff 에서 만들고, 빠진 파일이나 `TODO` 가 남으면 어떤 레포도 올리지 않습니다.
@@ -122,5 +122,5 @@ herdr 안(`HERDR_ENV=1`)에서만 씁니다. 일반 터미널에서는 쓰지 �
 ```
 
 - 오케스트레이터는 `.task.toml` 의 `[herdr] orchestrator` 이름의 워크스페이스입니다. 레포 판단·코드 조사, 범위·방식 질문, 작업 탭 내용 전달·요약, 지켜보기·알림, 직접 구현, 머지는 하지 않습니다.
-- 에이전트를 띄울 때 붙일 인자(Codex 모델·샌드박스 등)는 `[herdr] claude_args`·`codex_args` 에 둡니다. 형식은 [skills/orchestrate/SKILL.md](./skills/orchestrate/SKILL.md).
+- 에이전트를 띄울 때 붙일 인자(Codex 모델·샌드박스 등)는 `[herdr] claude_args`·`codex_args` 에 둡니다. 형식은 [orchestrate 설정](./skills/orchestrate/references/settings.md).
 - 프로젝트 AGENTS.md 에는 "herdr 안이면 orchestrate 스킬을 먼저 읽고 따른다" 는 연결 문장만 두면 Claude 와 Codex 가 같은 규칙을 씁니다.
