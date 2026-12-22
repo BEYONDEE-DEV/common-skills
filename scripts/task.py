@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""task — 작업 단위 멀티레포 worktree 관리 (new / list / status / pr / run / track / done)
+"""task — 작업 단위 멀티레포 worktree 관리 (new / list / status / pr / agent / run / track / done)
 
 프로젝트 루트(.task.toml 이 있는 폴더)에 레포들이 나란히 있고, 작업마다
 <worktrees>/<작업>/<레포> worktree 를 만든다. 규칙은 .task.toml 에서 읽는다.
@@ -18,6 +18,8 @@
   그다음 launched 목록의 프로세스를 끄고, 목록에 없는 프로세스가 작업 폴더에서 돌면 멈춘다. 목록의 정리 명령·파일을 처리하고 지운다.
 - herdr 안에서 실행하면 작업 워크스페이스를 만들고(이름은 [herdr] label, cwd 는 프로젝트 루트) done 때 닫는다.
   done 을 그 작업 워크스페이스 안에서 실행했으면 마지막 단계에서 잠시 기다린 뒤 닫는다.
+- Ovis(herdr-core) 안에서 실행하면(HC_TERMINAL_ID) herdr 대신 Ovis SDK 를 쓴다. 작업 워크스페이스는 agent 가 처음 에이전트를
+  띄울 때 만들고 ID 를 .task.json 에 적는다. done 은 그 ID 의 워크스페이스만 닫는다.
   [herdr] orchestrator 가 있으면 새 작업은 그 이름의 워크스페이스에서만 만든다(작업 탭 에이전트가 작업을 늘리지 않게).
 
 .task.toml 예 (키를 빼면 기본값: worktrees="worktrees", branch_prefix="feature-", default_base="dev",
@@ -32,7 +34,7 @@ reserved=["main"], run_hint 없음, [bases] 비어 있음):
     [issue]                               # 연결한 이슈의 ID 형식과 PR 링크 주소를 정한다
     url = "https://example.youtrack.cloud/issue/{id}"
     pattern = "PROJ-[0-9]+"
-    [herdr]                               # herdr 안에서 실행할 때만 쓴다
+    [herdr]                               # herdr·Ovis 안에서 실행할 때만 쓴다
     orchestrator = "my-project"           # 새 작업을 만들 수 있는 워크스페이스 이름(없으면 어디서나)
     label = "└ {task}"                    # 작업 워크스페이스 이름(기본 "{task}")
 """
@@ -87,6 +89,7 @@ class Config:
         herdr = data.get("herdr", {})
         self.herdr_orchestrator = herdr.get("orchestrator", "")  # 새 작업을 만들 수 있는 워크스페이스 이름
         self.herdr_label = herdr.get("label", "{task}")          # 작업 워크스페이스 이름
+        self.agent_args = {k: list(herdr.get(f"{k}_args", [])) for k in ("claude", "codex")}
 
 
 CFG: Config  # main() 에서 채운다
@@ -166,8 +169,43 @@ def fetch_base(repo: Path, base: str) -> str:
     return local
 
 
+def ovis_cli() -> str | None:
+    return shutil.which(os.environ.get("OVIS_CLI") or "ovis")
+
+
+def in_ovis() -> bool:
+    """Ovis(herdr-core)가 띄운 터미널인지. 옛 herdr 와는 워크스페이스를 공유하지 않는다."""
+    return bool(os.environ.get("HC_TERMINAL_ID")) and ovis_cli() is not None
+
+
+def ovis(tool: str, **data):
+    cli = ovis_cli()
+    if not cli:
+        raise Fail("ovis 명령을 찾지 못했습니다")
+    try:
+        proc = subprocess.run([cli, "sdk", "call", tool, "--input", json.dumps(data, ensure_ascii=False)],
+                              text=True, capture_output=True, timeout=40)
+    except subprocess.TimeoutExpired:
+        raise Fail(f"Ovis {tool} 응답이 없습니다. 이미 처리됐을 수 있으니 Ovis 화면을 확인한 뒤 다시 하세요") from None
+    try:
+        out = json.loads(proc.stdout or proc.stderr)
+    except ValueError:
+        out = None
+    if proc.returncode != 0 or out is None or (isinstance(out, dict) and isinstance(out.get("error"), dict)):
+        raise Fail(f"Ovis {tool} 실패\n{(proc.stdout or proc.stderr).strip()}")
+    return out
+
+
+def ovis_here() -> str:
+    """이 터미널이 있는 워크스페이스 id. 터미널 id 는 짧은 번호라 폴더가 이 프로젝트인지도 본다."""
+    root = CFG.root.resolve()
+    rows = [t for t in ovis("terminals.list") if t.get("terminal_id") == os.environ.get("HC_TERMINAL_ID")
+            and any(Path(t[k]).resolve().is_relative_to(root) for k in ("cwd", "foreground_cwd") if t.get(k))]
+    return rows[0]["workspace_id"] if len(rows) == 1 else ""
+
+
 def in_herdr() -> bool:
-    return os.environ.get("HERDR_ENV") == "1" and shutil.which("herdr") is not None
+    return not in_ovis() and os.environ.get("HERDR_ENV") == "1" and shutil.which("herdr") is not None
 
 
 def herdr_workspaces() -> list[dict]:
@@ -192,10 +230,11 @@ def herdr_task_ws(task: str) -> str:
 
 def check_orchestrator(task: str) -> None:
     """[herdr] orchestrator 가 있으면 새 작업은 그 워크스페이스에서만 만든다. 있는 작업에 레포를 더하는 건 된다."""
-    if not (CFG.herdr_orchestrator and in_herdr()):
+    if not (CFG.herdr_orchestrator and (in_ovis() or in_herdr())):
         return
-    here = os.environ.get("HERDR_WORKSPACE_ID", "")
-    label = next((w.get("label", "") for w in herdr_workspaces() if w.get("workspace_id") == here), "")
+    here = ovis_here() if in_ovis() else os.environ.get("HERDR_WORKSPACE_ID", "")
+    spaces = ovis("workspaces.list") if in_ovis() else herdr_workspaces()
+    label = next((w.get("label", "") for w in spaces if w.get("workspace_id") == here), "")
     if label != CFG.herdr_orchestrator:
         raise Fail(f"새 작업('{task}')은 오케스트레이터 워크스페이스('{CFG.herdr_orchestrator}')에서만 만듭니다"
                    f"(지금: '{label or here or '?'}'). 사용자에게 오케스트레이터 탭에서 새 작업으로 요청해 달라고 하세요. "
@@ -715,6 +754,8 @@ def create_task(a: argparse.Namespace, tdir: Path, pending: Path | None = None) 
     if not task_repos(tdir):
         info(f"· 레포 없이 만듦 — 고치기 전에 new {a.task} <레포...> 로 더하세요")
 
+    if in_ovis() and is_new:
+        info(f"· Ovis: 작업 워크스페이스는 에이전트를 띄울 때 만듦 (agent {a.task} claude|codex --prompt <지시>)")
     if in_herdr():
         label = herdr_task_label(a.task)
         if herdr_task_ws(a.task):
@@ -725,6 +766,53 @@ def create_task(a: argparse.Namespace, tdir: Path, pending: Path | None = None) 
     if CFG.run_hint:
         info()
         info("실행: " + CFG.run_hint.format(task=a.task))
+
+
+OVIS_WS = "ovis_workspace"
+AGENT_START_WAIT = 20  # 에이전트가 지시를 받아 일을 시작하는지 지켜보는 최대 초.
+
+
+def ovis_task_ws(meta: dict | None) -> str:
+    """작업에 적어 둔 Ovis 워크스페이스 id. 이미 닫혔으면 ""."""
+    ws = (meta or {}).get(OVIS_WS, "")
+    return ws if ws and any(w.get("workspace_id") == ws for w in ovis("workspaces.list")) else ""
+
+
+def cmd_agent(a: argparse.Namespace) -> None:
+    """Ovis 에서 작업 워크스페이스에 에이전트를 띄운다. 워크스페이스가 없으면 만들고, 있으면 새 탭으로 띄운다."""
+    tdir = task_dir(a.task)
+    if not in_ovis():
+        raise Fail("agent 는 Ovis 안에서만 씁니다. herdr 에서는 orchestrate 스킬의 herdr 명령을 쓰세요")
+    # 지시에 작업 폴더 절대 경로가 있으면 done 이 그 에이전트를 목록에 없는 프로세스로 본다. 시작 폴더가 루트라 상대 경로로 바꿔도 같다.
+    prompt = a.prompt.strip().replace(f"{tdir}/", f"{tdir.relative_to(CFG.root)}/")
+    if not prompt or prompt.startswith("-"):
+        raise Fail("--prompt 에 지시를 주세요(- 로 시작할 수 없음)")
+    extra = a.command or [x.replace("{root}", str(CFG.root)) for x in CFG.agent_args[a.kind]]
+    # Ovis 의 first_message 는 보고 있는 화면이 없으면 보류되므로 에이전트의 첫 지시 인자로 준다.
+    spec = {"cwd": str(CFG.root), "agent": {"kind": a.kind, "args": [*extra, prompt]}}
+    meta = load_meta(tdir) or {"issues": [], "issue_skipped": False}
+    ws = ovis_task_ws(meta)
+    if ws:
+        out = ovis("workspaces.create_tab", workspaceId=ws, label=a.label or a.kind, **spec)
+    else:
+        label = herdr_task_label(a.task)
+        if any(w.get("label") == label for w in ovis("workspaces.list")):
+            raise Fail(f"이 작업에 적히지 않은 Ovis 워크스페이스 '{label}' 가 이미 있습니다. 확인해 닫거나 이름을 바꾼 뒤 다시 하세요")
+        out = ovis("workspaces.create", label=label, **spec)
+        ws = meta[OVIS_WS] = out["workspace_id"]
+        save_meta(tdir, meta)
+    pane = out.get("pane_id", "")
+    if not out.get("agent_started"):
+        raise Fail(f"Ovis 탭({ws}, {pane})은 만들었지만 {a.kind} 를 띄우지 못했습니다: {out.get('error')}")
+    end, status = time.monotonic() + AGENT_START_WAIT, ""
+    while True:
+        status = next((s.get("status", "") for s in ovis("sessions.list") if s.get("paneId") == pane), "")
+        if status not in ("", "idle", "unknown"):
+            break
+        if time.monotonic() >= end:
+            raise Fail(f"{a.kind} 를 띄웠지만(pane {pane}) 일을 시작했는지 확인하지 못했습니다(상태: {status or '없음'}). 그 탭을 확인하세요")
+        time.sleep(1)
+    info(f"· Ovis: {a.kind} 띄움 — 워크스페이스 {ws}, pane {pane}, 상태 {status}")
 
 
 def cmd_list(a: argparse.Namespace) -> None:
@@ -1284,7 +1372,8 @@ def delete_remote_branch(r: Path, branch: str, tip: str) -> None:
 def cmd_done(a: argparse.Namespace) -> None:
     tdir = task_dir(a.task)
     os.chdir(CFG.root)
-    issue_ids = (load_meta(tdir) or {}).get("issues", [])
+    meta = load_meta(tdir) or {}
+    issue_ids = meta.get("issues", [])
 
     plan = []
     for r in task_repos(tdir):
@@ -1324,10 +1413,16 @@ def cmd_done(a: argparse.Namespace) -> None:
     shutil.rmtree(tdir)
     info(f"· 폴더 {tdir} 지움")
 
-    ws = herdr_task_ws(a.task)
+    tool = "Ovis" if meta.get(OVIS_WS) else "herdr"
+    try:
+        ws = ovis_task_ws(meta) if meta.get(OVIS_WS) else herdr_task_ws(a.task)
+        here = (ovis_here() if in_ovis() else "") if tool == "Ovis" else os.environ.get("HERDR_WORKSPACE_ID")
+    except Fail as e:
+        raise Fail(f"로컬 정리는 끝났습니다. Ovis 작업 워크스페이스({meta[OVIS_WS]})와 이슈 상태({', '.join(issue_ids) or '없음'})는 "
+                   f"처리하지 못했습니다. 직접 확인하세요\n{e}") from None
     if kept:
         if ws:
-            info(f"· herdr: 남긴 원격 브랜치가 있어({', '.join(kept)}) 작업 워크스페이스({ws})는 닫지 않았습니다. 확인한 뒤 닫으세요")
+            info(f"· {tool}: 남긴 원격 브랜치가 있어({', '.join(kept)}) 작업 워크스페이스({ws})는 닫지 않았습니다. 확인한 뒤 닫으세요")
         return
 
     try:
@@ -1339,17 +1434,20 @@ def cmd_done(a: argparse.Namespace) -> None:
         raise Fail(f"{message}\n{e}") from None
 
     if ws:
-        closing_self = ws == os.environ.get("HERDR_WORKSPACE_ID")
+        closing_self = ws == here
         if closing_self:
-            info(f"· herdr: 정리를 마쳐 {SELF_CLOSE_DELAY}초 뒤 이 워크스페이스({ws})를 닫습니다")
+            info(f"· {tool}: 정리를 마쳐 {SELF_CLOSE_DELAY}초 뒤 이 워크스페이스({ws})를 닫습니다")
             # 명령 종료와 함께 백그라운드 작업을 정리하는 실행기에서도 닫기 요청을 보낸다.
             time.sleep(SELF_CLOSE_DELAY)
         try:
-            run(["herdr", "workspace", "close", ws])
+            if tool == "Ovis":
+                ovis("workspaces.close", workspaceId=ws)
+            else:
+                run(["herdr", "workspace", "close", ws])
         except Fail as e:
-            raise Fail(f"로컬 정리는 끝났습니다. herdr 작업 워크스페이스({ws}) 닫기 실패\n{e}") from None
+            raise Fail(f"로컬 정리는 끝났습니다. {tool} 작업 워크스페이스({ws}) 닫기 실패\n{e}") from None
         if not closing_self:
-            info(f"· herdr: 작업 '{a.task}' 워크스페이스({ws}) 닫음")
+            info(f"· {tool}: 작업 '{a.task}' 워크스페이스({ws}) 닫음")
 
 
 # ---------- main ----------
@@ -1368,6 +1466,8 @@ USAGE = """\
 ./task.sh pr     <작업> [--repo <레포>...] [--rebased] 검사 → (첫 PR 이면 커밋 합침) → push → PR 생성/갱신
 ./task.sh run    <작업> [--name <이름>] -- <명령...>  백그라운드로 띄우고 작업 목록에 적기(done 때 끔)
 ./task.sh track  <작업> [--pid <pid>] [--path <경로>] [--cleanup '<명령>']  이미 띄운·만든 것을 목록에 더하기
+./task.sh agent  <작업> claude|codex --prompt <지시> [--label <탭 이름>] [-- <에이전트 인자...>]
+                 Ovis 안에서 작업 워크스페이스에 에이전트 띄우기(인자를 안 주면 .task.toml [herdr] <종류>_args)
 ./task.sh done   <작업> [--force]
 
 예:
@@ -1404,6 +1504,8 @@ def main(argv: list[str]) -> int:
     s = sub.add_parser("status"); s.add_argument("task"); s.set_defaults(fn=cmd_status)
     s = sub.add_parser("pr"); s.add_argument("task"); s.add_argument("--prepare", action="store_true")
     s.add_argument("--repo", action="append"); s.add_argument("--rebased", action="store_true"); s.set_defaults(fn=cmd_pr)
+    s = sub.add_parser("agent"); s.add_argument("task"); s.add_argument("kind", choices=["claude", "codex"])
+    s.add_argument("--prompt", required=True); s.add_argument("--label"); s.set_defaults(fn=cmd_agent)
     s = sub.add_parser("run"); s.add_argument("task"); s.add_argument("--name"); s.set_defaults(fn=cmd_run)
     s = sub.add_parser("track"); s.add_argument("task"); s.add_argument("--pid", type=int, action="append")
     s.add_argument("--path", action="append"); s.add_argument("--cleanup", action="append"); s.set_defaults(fn=cmd_track)
@@ -1411,7 +1513,7 @@ def main(argv: list[str]) -> int:
     if argv[:1] == ["_tag-head"]:  # tag_unpushed_commits 의 rebase --exec 전용
         return tag_head_commit()
     command: list[str] = []
-    if argv[:1] == ["run"] and "--" in argv:  # run 의 -- 뒤는 띄울 명령 그대로
+    if argv[:1] in (["run"], ["agent"]) and "--" in argv:  # run 의 -- 뒤는 띄울 명령, agent 는 에이전트 인자 그대로
         i = argv.index("--")
         argv, command = argv[:i], argv[i + 1:]
     a = p.parse_args(argv)

@@ -78,6 +78,43 @@ FAKE_HERDR = textwrap.dedent('''\
     json.dump(data, open(db, "w"), ensure_ascii=False)
 ''')
 
+# 워크스페이스·탭을 파일(JSON)에 기록하는 가짜 ovis. task.py 가 쓰는 sdk call 만 흉내 낸다.
+FAKE_OVIS = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import json, os, sys
+    db = os.environ["FAKE_OVIS_DB"]
+    data = json.load(open(db))
+    assert sys.argv[1:3] == ["sdk", "call"] and sys.argv[4] == "--input", sys.argv
+    tool, arg = sys.argv[3], json.loads(sys.argv[5])
+    data["calls"].append([tool, arg])
+    def fail(code):
+        json.dump(data, open(db, "w"))
+        print(json.dumps({"error": {"kind": "x", "code": code}}))
+        sys.exit(1)
+    if tool in data["fail"]: fail("unreachable")
+    def pane(ws):
+        pid = f"t{len(data['terminals']) + 1}"
+        started = not data.get("no_agent")
+        data["terminals"].append({"pane_id": pid, "terminal_id": pid, "workspace_id": ws, "cwd": arg["cwd"]})
+        data["sessions"].append({"paneId": pid, "status": "working"})
+        out = {"workspace_id": ws, "pane_id": pid, "agent_started": started}
+        return out if started else {**out, "error": "agent_missing"}
+    if tool == "workspaces.list": out = data["workspaces"]
+    elif tool == "terminals.list": out = data["terminals"]
+    elif tool == "sessions.list": out = data["sessions"]
+    elif tool == "workspaces.create":
+        ws = f"ovis-{len(data['calls'])}"
+        data["workspaces"].append({"workspace_id": ws, "label": arg["label"]})
+        out = pane(ws)
+    elif tool == "workspaces.create_tab": out = pane(arg["workspaceId"])
+    elif tool == "workspaces.close":
+        data["workspaces"] = [w for w in data["workspaces"] if w["workspace_id"] != arg["workspaceId"]]
+        out = {"ok": True}
+    else: fail("unknown_tool")
+    json.dump(data, open(db, "w"), ensure_ascii=False)
+    print(json.dumps(out))
+''')
+
 CONFIG = textwrap.dedent('''\
     worktrees = "worktrees"
     branch_prefix = "dev-feature-"
@@ -128,7 +165,8 @@ class TaskTests(unittest.TestCase):
         self.env = {**os.environ, "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}",
                     "FAKE_GH_DB": str(self.tmp / "gh.json"), "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
                     "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
-        self.env.pop("HERDR_ENV", None)
+        for name in ("HERDR_ENV", "HC_TERMINAL_ID", "OVIS_CLI"):  # 테스트를 herdr·Ovis 안에서 돌려도 실제 화면을 건드리지 않게
+            self.env.pop(name, None)
         self.root.mkdir()
         (self.root / ".task.toml").write_text(CONFIG)
         for name in ("api", "other"):
@@ -918,6 +956,97 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("초 뒤 이 워크스페이스(w2)를 닫습니다", out.stdout)
         self.assertEqual(self.labels(), ["proj"], "done 명령이 끝나기 전에 herdr에 닫기를 요청한다")
+
+    # ---------- Ovis ----------
+
+    def use_ovis(self) -> None:
+        """오케스트레이터 워크스페이스(ovis-main)의 터미널 t1 에서 실행하는 것으로 둔다."""
+        cli = self.tmp / "bin" / "ovis"
+        cli.write_text(FAKE_OVIS)
+        cli.chmod(0o755)
+        self.ovis_save({"workspaces": [{"workspace_id": "ovis-main", "label": "proj"}], "sessions": [], "calls": [], "fail": [],
+                        "terminals": [{"pane_id": "t1", "terminal_id": "t1", "workspace_id": "ovis-main", "cwd": str(self.root)}]})
+        self.env.update(HC_TERMINAL_ID="t1", FAKE_OVIS_DB=str(self.tmp / "ovis.json"))
+        with open(self.root / ".task.toml", "a") as f:
+            f.write('[herdr]\norchestrator = "proj"\nlabel = "└ {task}"\n'
+                    'codex_args = ["-m", "gpt", "--add-dir", "{root}", "-c", \'x="ssh -F /dev/null"\']\n')
+
+    def ovis_save(self, data: dict) -> None:
+        (self.tmp / "ovis.json").write_text(json.dumps(data))
+
+    def ovis_state(self) -> dict:
+        return json.loads((self.tmp / "ovis.json").read_text())
+
+    def test_ovis_agent_creates_workspace_then_tabs_and_done_closes_only_it(self) -> None:
+        self.use_ovis()
+        out = self.task("new", "t1", "api", "--no-issue")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(len(self.ovis_state()["workspaces"]), 1, "워크스페이스는 에이전트를 띄울 때 만든다")
+        brief = self.root / "worktrees/t1/.handoff/brief.md"
+        out = self.task("agent", "t1", "codex", "--prompt", f"{brief} 를 읽고 해.")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        created = next(arg for tool, arg in self.ovis_state()["calls"] if tool == "workspaces.create")
+        self.assertEqual((created["label"], created["cwd"]), ("└ t1", str(self.root)))
+        self.assertEqual(created["agent"], {"kind": "codex", "args": [
+            "-m", "gpt", "--add-dir", str(self.root), "-c", 'x="ssh -F /dev/null"', "worktrees/t1/.handoff/brief.md 를 읽고 해."]})
+        ws = json.loads((self.root / "worktrees/t1/.task.json").read_text())["ovis_workspace"]
+
+        out = self.task("agent", "t1", "claude", "--prompt", "리뷰해", "--label", "review", "--", "--model", "opus")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        tool, tab = next(c for c in self.ovis_state()["calls"] if c[0] == "workspaces.create_tab")
+        self.assertEqual((tab["workspaceId"], tab["label"], tab["agent"]["args"]), (ws, "review", ["--model", "opus", "리뷰해"]))
+
+        data = self.ovis_state()
+        data["workspaces"].append({"workspace_id": "ovis-other", "label": "└ t1"})  # 이름만 같은 사용자의 워크스페이스
+        self.ovis_save(data)
+        out = self.task("done", "t1")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual([w["workspace_id"] for w in self.ovis_state()["workspaces"]], ["ovis-main", "ovis-other"])
+
+    def test_ovis_only_orchestrator_creates_tasks(self) -> None:
+        self.use_ovis()
+        data = self.ovis_state()
+        data["workspaces"].append({"workspace_id": "ovis-2", "label": "└ t0"})
+        data["terminals"].append({"pane_id": "t2", "terminal_id": "t2", "workspace_id": "ovis-2", "cwd": str(self.root)})
+        data["terminals"].append({"pane_id": "t3", "terminal_id": "t3", "workspace_id": "ovis-main", "cwd": "/"})
+        self.ovis_save(data)
+        for terminal in ("t2", "t3"):  # 작업 탭 / 다른 폴더의 터미널
+            self.env["HC_TERMINAL_ID"] = terminal
+            self.assertIn("오케스트레이터 워크스페이스('proj')에서만", self.task("new", "t1", "--no-issue").stderr)
+        self.assertFalse((self.root / "worktrees/t1").exists())
+
+    def test_ovis_does_not_touch_old_herdr(self) -> None:
+        self.use_herdr("w1", [{"workspace_id": "w1", "label": "proj"}])
+        config = (self.root / ".task.toml").read_text()
+        self.use_ovis()
+        (self.root / ".task.toml").write_text(config)
+        self.assertEqual(self.task("new", "t1", "--no-issue").returncode, 0)
+        self.assertEqual(self.labels(), ["proj"], "두 환경이 다 보여도 Ovis 터미널이면 herdr 에 만들지 않는다")
+
+    def test_ovis_agent_failures(self) -> None:
+        self.assertEqual(self.task("new", "t1", "--no-issue").returncode, 0)
+        self.assertIn("Ovis 안에서만", self.task("agent", "t1", "codex", "--prompt", "해").stderr)
+        self.use_ovis()
+        data = self.ovis_state()
+        self.ovis_save({**data, "workspaces": [*data["workspaces"], {"workspace_id": "x", "label": "└ t1"}]})
+        self.assertIn("적히지 않은 Ovis 워크스페이스", self.task("agent", "t1", "codex", "--prompt", "해").stderr)
+        self.ovis_save({**data, "no_agent": True})
+        self.assertIn("띄우지 못했습니다: agent_missing", self.task("agent", "t1", "codex", "--prompt", "해").stderr)
+        self.assertIn("ovis_workspace", json.loads((self.root / "worktrees/t1/.task.json").read_text()), "만든 워크스페이스는 적어 둔다")
+        self.ovis_save({**self.ovis_state(), "fail": ["workspaces.close"]})
+        out = self.task("done", "t1")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("로컬 정리는 끝났습니다. Ovis 작업 워크스페이스", out.stderr)
+
+    def test_ovis_done_from_task_tab_closes_itself_last(self) -> None:
+        self.use_ovis()
+        self.task("new", "t1", "--no-issue")
+        self.task("agent", "t1", "claude", "--prompt", "해")
+        self.env["HC_TERMINAL_ID"] = "t2"
+        out = self.task("done", "t1")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("초 뒤 이 워크스페이스", out.stdout)
+        self.assertEqual([w["label"] for w in self.ovis_state()["workspaces"]], ["proj"])
 
     def test_done_in_own_workspace_reports_close_error(self) -> None:
         self.use_herdr("w1", [{"workspace_id": "w1", "label": "proj"}])
