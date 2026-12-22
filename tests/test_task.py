@@ -554,6 +554,23 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(self.sh("git", "ls-remote", "origin", "dev-feature-t1", cwd=api).split()[0],
                          self.sh("git", "rev-parse", "HEAD", cwd=api))
 
+    def test_pr_uses_base_given_to_new(self) -> None:
+        api = self.root / "api"
+        self.commit(api, "rel.txt", "colleague release")
+        self.sh("git", "push", "-q", "origin", "HEAD:refs/heads/release", cwd=api)
+        self.assertEqual(self.task("new", "t1", "api", "--no-issue", "--base", "release").returncode, 0)
+        self.assertEqual(self.task("new", "t1", "other").returncode, 0)  # 레포를 더해도 저장한 기준은 남는다
+        self.commit(self.root / "worktrees/t1/api", "a.txt", "wip a")
+        self.commit(self.root / "worktrees/t1/api", "b.txt", "wip b")
+        self.assertIn("(← release) 앞섬 2", self.task("status", "t1").stdout)
+        self.assertNotIn("colleague release", self.task("pr", "t1", "--prepare").stdout)
+        (self.root / "worktrees/t1/.pr/api.md").write_text(body("추가", [("a.txt", "+1 −0"), ("b.txt", "+1 −0")]))
+        out = self.task("pr", "t1")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(self.prs()[0]["base"], "release")
+        self.assertEqual(self.sh("git", "log", "--format=%s", "origin/dev..HEAD", cwd=self.root / "worktrees/t1/api"),
+                         "추가\ncolleague release", "동료 커밋은 합치지 않는다")
+
     def test_skipped_issue_shows_none(self) -> None:
         self.task("new", "t1", "api", "--no-issue")
         api = self.root / "worktrees/t1/api"
@@ -591,7 +608,7 @@ class TaskTests(unittest.TestCase):
         self.task("new", "t1", "api", "--no-issue")
         api = self.root / "worktrees/t1/api"
         self.commit(api, "a.txt", "local only")
-        self.assertIn("머지된 PR 없음", self.task("done", "t1").stderr)
+        self.assertIn("머지된 PR 에도 없는 커밋 1개", self.task("done", "t1").stderr)
         (api / "x.txt").write_text("x")
         self.assertIn("커밋 안 된 변경", self.task("done", "t1", "--force").stderr)
         (api / "x.txt").unlink()
@@ -791,6 +808,48 @@ class TaskTests(unittest.TestCase):
                 (self.tmp / "herdr.json").write_text(json.dumps(data))
                 self.env["HERDR_WORKSPACE_ID"] = "w1"
 
+    def test_done_refuses_commit_made_after_merge(self) -> None:
+        for remote_deleted in (False, True):
+            with self.subTest(remote_deleted=remote_deleted):
+                task = f"t{int(remote_deleted)}"
+                wt, tip = self.pushed_task(task)
+                self.add_pr("MERGED", tip, head=f"dev-feature-{task}")
+                if remote_deleted:
+                    self.sh("git", "push", "-q", "origin", "--delete", f"dev-feature-{task}", cwd=self.root / "api")
+                self.commit(wt, "later.txt", "after merge")
+                out = self.task("done", task)
+                self.assertNotEqual(out.returncode, 0)
+                self.assertIn("머지된 PR 에도 없는 커밋 1개", out.stderr)
+                self.assertTrue((wt / "later.txt").exists())
+                self.assertEqual(self.remote_branch(f"dev-feature-{task}") == "", remote_deleted, "원격도 건드리지 않는다")
+                out = self.task("done", task, "--force")
+                self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_done_fetches_merged_head_missing_locally(self) -> None:
+        wt, tip = self.pushed_task()
+        clone = self.tmp / "colleague"
+        self.sh("git", "clone", "-q", "-b", "dev-feature-t1", str(self.tmp / "remotes/api.git"), str(clone), cwd=self.tmp)
+        self.commit(clone, "review.txt", "colleague commit")
+        self.sh("git", "push", "-q", "origin", "HEAD:refs/pull/1/head", cwd=clone)
+        self.add_pr("MERGED", self.sh("git", "rev-parse", "HEAD", cwd=clone))
+        self.sh("git", "push", "-q", "origin", "--delete", "dev-feature-t1", cwd=self.root / "api")
+        out = self.task("done", "t1")
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_done_refuses_open_pr_before_touching_any_repo(self) -> None:
+        wt, tip = self.pushed_task()
+        self.add_pr("MERGED", tip)
+        self.task("new", "t1", "other")
+        other = self.root / "worktrees/t1/other"
+        self.commit(other, "b.txt", "work")
+        self.sh("git", "push", "-q", "origin", "HEAD:refs/heads/dev-feature-t1", cwd=other)
+        self.add_pr("OPEN", self.sh("git", "rev-parse", "HEAD", cwd=other), repo="other")
+        out = self.task("done", "t1")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("other: PR #2 열려 있음", out.stderr)
+        self.assertTrue(wt.exists() and other.exists())
+        self.assertNotEqual(self.remote_branch(), "", "머지된 다른 레포의 원격 브랜치도 아직 지우지 않는다")
+
     def test_done_skips_missing_remote_branch_silently(self) -> None:
         _, tip = self.pushed_task()
         self.add_pr("MERGED", tip)
@@ -842,7 +901,7 @@ class TaskTests(unittest.TestCase):
         api = self.root / "worktrees/t1/api"
 
         self.commit(api, "a.txt", "local only")
-        self.assertIn("머지된 PR 없음", self.task("done", "t1").stderr)
+        self.assertIn("머지된 PR 에도 없는 커밋 1개", self.task("done", "t1").stderr)
         (api / "x.txt").write_text("x")
         self.assertIn("커밋 안 된 변경", self.task("done", "t1", "--force").stderr)
         (api / "x.txt").unlink()
