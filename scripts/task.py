@@ -14,7 +14,7 @@
   빠진 파일·TODO 가 남으면 어떤 레포도 올리지 않는다. 커밋 목록과 관련 PR 링크는 스크립트가 붙인다.
 - 작업에서 띄운 것(오래 도는 프로세스, 작업 폴더 밖에 만든 파일, 정리 때 돌릴 명령)은 띄울 때 작업 기록(.task.json)
   launched 목록에 적는다: run 으로 띄우거나 track 으로 더한다.
-- done 은 잃을 커밋이 없을 때만 지운다: 미커밋 변경이 없고, (원격에 없는 커밋이 없거나 || 머지된 PR 이 있거나).
+- done 은 잃을 커밋이 없을 때만 지운다: 미커밋 변경이 없고, 모든 커밋이 원격이나 머지된 PR 에 있고, 열린 PR 이 없을 때.
   그다음 launched 목록의 프로세스를 끄고, 목록에 없는 프로세스가 작업 폴더에서 돌면 멈춘다. 목록의 정리 명령·파일을 처리하고 지운다.
 - herdr 안에서 실행하면 작업 워크스페이스를 만들고(이름은 [herdr] label, cwd 는 프로젝트 루트) done 때 닫는다.
   done 을 그 작업 워크스페이스 안에서 실행했으면 마지막 단계에서 잠시 기다린 뒤 닫는다.
@@ -708,6 +708,9 @@ def create_task(a: argparse.Namespace, tdir: Path, pending: Path | None = None) 
         if remote_sha(main, branch):
             raise Fail(f"{r}: 원격에 {branch} 가 이미 있습니다(지난 작업일 수 있음). 다른 작업 이름이나 --branch 를 쓰세요")
         git(main, "worktree", "add", "--quiet", "--no-track", "-b", branch, str(path), f"origin/{base}")
+        if a.base:  # 설정과 다를 수 있는 기준은 적어 두고 status·pr 이 그대로 쓴다
+            meta.setdefault("bases", {})[r] = base
+            save_meta(tdir, meta)
         info(f"· {r}: {branch} ← origin/{base} ({sha[:9]})")
     if not task_repos(tdir):
         info(f"· 레포 없이 만듦 — 고치기 전에 new {a.task} <레포...> 로 더하세요")
@@ -862,7 +865,7 @@ def with_generated(text: str, commits: list[str], related: list[str], issues: li
 # ---------- status / pr ----------
 
 def repo_ctx(r: Path, tdir: Path, fetch: bool = True) -> dict:
-    base = base_of(r.name)
+    base = (load_meta(tdir) or {}).get("bases", {}).get(r.name) or base_of(r.name)
     if fetch:
         fetch_base(r, base)
     branch = git(r, "rev-parse", "--abbrev-ref", "HEAD")
@@ -1243,12 +1246,31 @@ def remote_branch_plan(r: Path, branch: str) -> tuple[str, str, str] | None:
     pr = max(prs, key=lambda p: p["number"])
     n = f"PR #{pr['number']}"
     if pr["state"] == "OPEN":
-        return ("keep", tip, f"{n} 열려 있음")
+        return ("open", tip, f"{n} 열려 있음")
     if pr["state"] != "MERGED":
         return ("keep", tip, f"{n} 머지 안 되고 닫힘")
     if pr["headRefOid"] != tip:
         return ("keep", tip, f"{n} 머지 뒤 새 커밋이 올라옴")
     return ("delete", tip, f"{n} 머지됨")
+
+
+def unsaved_commits(r: Path, branch: str) -> int:
+    """원격에도 없고 머지된 PR 에도 들어 있지 않은 커밋 수. 머지 뒤 새로 만든 커밋도 센다."""
+    def count(*known: str) -> int:
+        return int(git(r, "rev-list", "--count", "HEAD", "--not", "--remotes", *known))
+
+    if not count():
+        return 0
+    heads = []
+    for pr in gh_json(r, "pr", "list", "--head", branch, "--state", "merged", "--limit", "100",
+                      "--json", "number,headRefOid") or []:
+        oid = pr["headRefOid"]
+        if not git_ok(r, "cat-file", "-e", f"{oid}^{{commit}}"):
+            # 다른 곳에서 PR 에 커밋을 더했으면 마지막 커밋이 로컬에 없다.
+            git_ok(r, "fetch", "--quiet", "origin", f"refs/pull/{pr['number']}/head")
+        if git_ok(r, "cat-file", "-e", f"{oid}^{{commit}}"):
+            heads.append(oid)
+    return count(*heads)
 
 
 def delete_remote_branch(r: Path, branch: str, tip: str) -> None:
@@ -1269,12 +1291,13 @@ def cmd_done(a: argparse.Namespace) -> None:
         branch = git(r, "rev-parse", "--abbrev-ref", "HEAD")
         if git(r, "status", "--porcelain"):
             raise Fail(f"{r.name}: 커밋 안 된 변경이 있습니다")
-        local_only = int(git(r, "rev-list", "--count", "HEAD", "--not", "--remotes"))
-        if local_only:
-            merged = gh_json(r, "pr", "list", "--head", branch, "--state", "merged", "--json", "number") or []
-            if not merged and not a.force:
-                raise Fail(f"{r.name}: 원격에 없는 커밋 {local_only}개, 머지된 PR 없음 ({branch}). push 하거나 --force")
-        plan.append((r, branch, remote_branch_plan(r, branch)))
+        unsaved = 0 if a.force else unsaved_commits(r, branch)
+        if unsaved:
+            raise Fail(f"{r.name}: 원격에도 머지된 PR 에도 없는 커밋 {unsaved}개 ({branch}). push 하거나, 버리려면 --force")
+        rp = remote_branch_plan(r, branch)
+        if rp and rp[0] == "open" and not a.force:
+            raise Fail(f"{r.name}: {rp[2]} ({branch}). 머지하거나 닫은 뒤 다시 정리하세요. PR 을 둔 채 로컬만 지우려면 --force")
+        plan.append((r, branch, rp))
 
     # 원격 브랜치는 로컬 정리 전에 지운다. 실패하면 아무것도 끄거나 지우지 않은 채 멈춘다.
     kept = []
