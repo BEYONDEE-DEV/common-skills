@@ -115,6 +115,22 @@ FAKE_OVIS = textwrap.dedent('''\
     print(json.dumps(out))
 ''')
 
+# 터미널 라벨만 다루는 가짜 hc(herdr-core). 가짜 ovis 와 같은 파일을 쓴다.
+FAKE_HC = textwrap.dedent('''\
+    #!/usr/bin/env python3
+    import json, os, sys
+    db = os.environ["FAKE_OVIS_DB"]
+    data = json.load(open(db))
+    if data.get("hc_broken"): sys.exit("hc: unknown command")
+    t = next(t for t in data["terminals"] if t["terminal_id"] == sys.argv[2])
+    labels = t.setdefault("labels", {"herdr.space": t["workspace_id"]})
+    if sys.argv[1] == "label":
+        key, _, value = sys.argv[3].partition("=")
+        labels[key] = value
+        json.dump(data, open(db, "w"), ensure_ascii=False)
+    print(json.dumps({"address": t["terminal_id"], "labels": labels}))
+''')
+
 CONFIG = textwrap.dedent('''\
     worktrees = "worktrees"
     branch_prefix = "dev-feature-"
@@ -964,6 +980,9 @@ class TaskTests(unittest.TestCase):
         cli = self.tmp / "bin" / "ovis"
         cli.write_text(FAKE_OVIS)
         cli.chmod(0o755)
+        hc = self.tmp / "bin" / "hc"
+        hc.write_text(FAKE_HC)
+        hc.chmod(0o755)
         self.ovis_save({"workspaces": [{"workspace_id": "ovis-main", "label": "proj"}], "sessions": [], "calls": [], "fail": [],
                         "terminals": [{"pane_id": "t1", "terminal_id": "t1", "workspace_id": "ovis-main", "cwd": str(self.root)}]})
         self.env.update(HC_TERMINAL_ID="t1", FAKE_OVIS_DB=str(self.tmp / "ovis.json"))
@@ -1014,6 +1033,38 @@ class TaskTests(unittest.TestCase):
             self.env["HC_TERMINAL_ID"] = terminal
             self.assertIn("오케스트레이터 워크스페이스('proj')에서만", self.task("new", "t1", "--no-issue").stderr)
         self.assertFalse((self.root / "worktrees/t1").exists())
+
+    def group_labels(self) -> dict:
+        return {t["terminal_id"]: json.loads(t.get("labels", {}).get("ovis.worktree") or "null") for t in self.ovis_state()["terminals"]}
+
+    def test_ovis_groups_task_under_orchestrator(self) -> None:
+        self.use_ovis()
+        data = self.ovis_state()
+        data["terminals"].append({"pane_id": "t2", "terminal_id": "t2", "workspace_id": "ovis-other", "cwd": "/"})
+        self.ovis_save(data)
+        self.task("new", "t1", "--no-issue")
+        out = self.task("agent", "t1", "claude", "--prompt", "해")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertNotIn("묶지 못했습니다", out.stdout)
+        got, root = self.group_labels(), str(self.root)
+        self.assertEqual((got["t1"]["repo_key"], got["t1"]["checkout_path"], got["t1"]["is_linked_worktree"]), (root, root, False))
+        self.assertEqual((got["t3"]["repo_key"], got["t3"]["checkout_path"], got["t3"]["is_linked_worktree"]),
+                         (root, f"{root}/worktrees/t1", True))
+        self.assertIsNone(got["t2"], "관계없는 워크스페이스에는 붙이지 않는다")
+
+    def test_ovis_group_failure_does_not_stop_agent(self) -> None:
+        self.use_ovis()
+        other = json.dumps({"repo_key": "/other/.git"})
+        base = self.ovis_state()
+        mine = {**base["terminals"][0], "labels": {"herdr.space": "ovis-main", "ovis.worktree": other}}
+        for task, change in (("t1", {"hc_broken": True}), ("t2", {"terminals": [mine]})):
+            with self.subTest(task):
+                self.ovis_save({**base, **change})
+                self.task("new", task, "--no-issue")
+                out = self.task("agent", task, "claude", "--prompt", "해")
+                self.assertEqual(out.returncode, 0, out.stderr)
+                self.assertIn("묶지 못했습니다", out.stdout)
+        self.assertEqual(self.group_labels()["t1"], json.loads(other), "이미 있는 다른 저장소 묶음은 바꾸지 않는다")
 
     def test_ovis_does_not_touch_old_herdr(self) -> None:
         self.use_herdr("w1", [{"workspace_id": "w1", "label": "proj"}])

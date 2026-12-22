@@ -5,7 +5,7 @@ herdr 와 Ovis 가 같은 설정을 쓴다.
 ```toml
 [herdr]
 orchestrator = "my-project"
-label = "└ {task}"
+label = "{task}"
 claude_args = []
 codex_args = ["-m", "<모델>", "-c", "model_reasoning_effort=high",
               "-s", "workspace-write", "--add-dir", "{root}",

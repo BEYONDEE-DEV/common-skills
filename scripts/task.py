@@ -20,6 +20,7 @@
   done 을 그 작업 워크스페이스 안에서 실행했으면 마지막 단계에서 잠시 기다린 뒤 닫는다.
 - Ovis(herdr-core) 안에서 실행하면(HC_TERMINAL_ID) herdr 대신 Ovis SDK 를 쓴다. 작업 워크스페이스는 agent 가 처음 에이전트를
   띄울 때 만들고 ID 를 .task.json 에 적는다. done 은 그 ID 의 워크스페이스만 닫는다.
+  [herdr] orchestrator 가 있으면 사이드바에서 작업 워크스페이스를 그 아래로 묶는다(묶지 못해도 작업은 된다).
   [herdr] orchestrator 가 있으면 새 작업은 그 이름의 워크스페이스에서만 만든다(작업 탭 에이전트가 작업을 늘리지 않게).
 
 .task.toml 예 (키를 빼면 기본값: worktrees="worktrees", branch_prefix="feature-", default_base="dev",
@@ -36,7 +37,7 @@ reserved=["main"], run_hint 없음, [bases] 비어 있음):
     pattern = "PROJ-[0-9]+"
     [herdr]                               # herdr·Ovis 안에서 실행할 때만 쓴다
     orchestrator = "my-project"           # 새 작업을 만들 수 있는 워크스페이스 이름(없으면 어디서나)
-    label = "└ {task}"                    # 작업 워크스페이스 이름(기본 "{task}")
+    label = "{task}"                      # 작업 워크스페이스 이름(기본 "{task}")
 """
 from __future__ import annotations
 
@@ -778,6 +779,41 @@ def ovis_task_ws(meta: dict | None) -> str:
     return ws if ws and any(w.get("workspace_id") == ws for w in ovis("workspaces.list")) else ""
 
 
+GROUP_LABEL = "ovis.worktree"
+
+
+def hc_labels(terminal: str) -> dict:
+    out = json.loads(run(["hc", "get", terminal, "--json"]).stdout)
+    return out.get("terminal", out).get("labels") or {}
+
+
+def ovis_group(ws: str, tdir: Path) -> None:
+    """사이드바에서 작업 워크스페이스를 오케스트레이터 아래로 묶는다.
+    Ovis 0.5.18 에는 상위를 정하는 기능이 없고, 터미널의 ovis.worktree 라벨(저장소·원본·worktree)만 보고 묶는다.
+    공식 기능이 아니므로 안 되면 알리기만 하고 넘어간다. 다른 값이 이미 있는 터미널은 바꾸지 않는다."""
+    if not CFG.herdr_orchestrator:
+        return
+    try:
+        parents = [w["workspace_id"] for w in ovis("workspaces.list") if w.get("label") == CFG.herdr_orchestrator]
+        if len(parents) != 1:
+            raise Fail(f"이름이 '{CFG.herdr_orchestrator}' 인 워크스페이스가 {len(parents)}개입니다")
+        root = str(CFG.root)
+        facts = {"repo_key": root, "repo_name": CFG.root.name, "repo_root": root}
+        for space, path, linked in ((parents[0], root, False), (ws, str(tdir), True)):
+            value = json.dumps({**facts, "checkout_path": path, "is_linked_worktree": linked}, ensure_ascii=False)
+            for t in [t["terminal_id"] for t in ovis("terminals.list") if t.get("workspace_id") == space]:
+                labels = hc_labels(t)
+                if labels.get("herdr.space") != space:
+                    raise Fail(f"터미널 {t} 가 Ovis 와 hc 에서 다르게 보입니다")
+                now = labels.get(GROUP_LABEL)
+                if now and json.loads(now).get("repo_key") != root:
+                    raise Fail(f"터미널 {t} 에 다른 저장소 묶음이 이미 있습니다")
+                if not now:
+                    run(["hc", "label", t, f"{GROUP_LABEL}={value}"])
+    except (Fail, OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        info(f"· Ovis: 사이드바에서 '{CFG.herdr_orchestrator}' 아래로 묶지 못했습니다(작업에는 지장 없음): {e}")
+
+
 def cmd_agent(a: argparse.Namespace) -> None:
     """Ovis 에서 작업 워크스페이스에 에이전트를 띄운다. 워크스페이스가 없으면 만들고, 있으면 새 탭으로 띄운다."""
     tdir = task_dir(a.task)
@@ -804,6 +840,7 @@ def cmd_agent(a: argparse.Namespace) -> None:
     pane = out.get("pane_id", "")
     if not out.get("agent_started"):
         raise Fail(f"Ovis 탭({ws}, {pane})은 만들었지만 {a.kind} 를 띄우지 못했습니다: {out.get('error')}")
+    ovis_group(ws, tdir)
     end, status = time.monotonic() + AGENT_START_WAIT, ""
     while True:
         status = next((s.get("status", "") for s in ovis("sessions.list") if s.get("paneId") == pane), "")
