@@ -7,11 +7,14 @@
   4. 확인한 것을 짧게 보고하고 물을 것을 이 탭에서 묻는다.
 - **작업에서 띄운 것은 목록에 적는다.** 개발 서버 등 계속 도는 것은 `task.py run <작업> -- <명령>` 으로 띄우고, 다른 방법으로 띄운 프로세스·작업 폴더 밖 파일·컨테이너는 `task.py track` 으로 적는다(task 스킬). `done` 이 이 목록대로 끄고 지운다.
 - **정리는 이 탭에서 `task.py done <작업>` 으로 한다.** 다 정리되면 이 워크스페이스가 1초 뒤 닫히고 이 에이전트도 꺼진다. 사용자가 읽어야 할 것이 있으면 닫히지 않는다.
-- **새 작업을 만들지 않는다**(`[herdr] orchestrator` 가 없는 프로젝트는 예외). 다른 이름으로 `task.py new` 를 부르거나 `herdr workspace create` 를 하지 않는다(오케스트레이터가 모르는 작업이 생긴다). 다른 작업이 필요하면 하던 것을 마무리하고 "오케스트레이터 탭에서 새 작업으로 요청해 달라" 고 사용자에게 알린다. 지금 작업에 레포를 더하는 `task.py new <지금 작업> <레포>` 는 된다.
-- **다른 에이전트에게 맡길 때는 herdr 새 탭으로 띄운다.** 한 세션 안의 서브에이전트(Agent 도구 등)나 `codex exec` 같은 하위 프로세스로 돌리지 않는다(사용자가 진행을 볼 수 없다). pane 으로 나누지 않고, 띄울지 묻지 않는다.
-  - 탭: `herdr tab create --workspace $HERDR_WORKSPACE_ID --cwd <프로젝트 루트> --label <이름> --no-focus` → `herdr pane list --workspace $HERDR_WORKSPACE_ID` 로 새 pane 을 찾는다.
-  - 에이전트: [create-task.md](create-task.md) 의 "에이전트 띄우기" 와 같은 명령·인자로, `<작업>` 대신 `<이름>` 을 준다. 사용자가 그때 다른 모델·강도를 말하면 그것을 쓴다.
-  - 지시는 파일로 써서 `herdr agent prompt <이름> "<파일> 을 읽고 해."` 로 보내고, `herdr agent wait`·`agent read` 로 결과를 읽는다.
+- **새 작업을 만들지 않는다**(`[herdr] orchestrator` 가 없는 프로젝트는 예외). 다른 이름으로 `task.py new` 를 부르거나 워크스페이스를 직접 만들지 않는다(오케스트레이터가 모르는 작업이 생긴다). 다른 작업이 필요하면 하던 것을 마무리하고 "오케스트레이터 탭에서 새 작업으로 요청해 달라" 고 사용자에게 알린다. 지금 작업에 레포를 더하는 `task.py new <지금 작업> <레포>` 는 된다.
+- **다른 에이전트에게 맡길 때는 이 워크스페이스의 새 탭으로 띄운다.** 한 세션 안의 서브에이전트(Agent 도구 등)나 `codex exec` 같은 하위 프로세스로 돌리지 않는다(사용자가 진행을 볼 수 없다). pane 으로 나누지 않고, 띄울지 묻지 않는다.
+  - **Ovis**: `task.py agent <지금 작업> claude|codex --label <이름> --prompt "<파일> 을 읽고 해."`. 이어서 시킬 때는 `ovis sdk call sessions.list` 에서 그 pane 이 쉬는지 보고 `sessions.send`(`paneId`·`message`)로 보낸다. 결과는 `sessions.read`(`paneId`·`prompts`)로 읽는다. 사용자가 그때 다른 모델·강도를 말하면 명령 끝에 `-- <에이전트 인자 전부>` 를 붙인다(`.task.toml` 값 대신 쓰인다).
+  - **herdr**
+    - 탭: `herdr tab create --workspace $HERDR_WORKSPACE_ID --cwd <프로젝트 루트> --label <이름> --no-focus` → `herdr pane list --workspace $HERDR_WORKSPACE_ID` 로 새 pane 을 찾는다.
+    - 에이전트: [create-task.md](create-task.md) 의 herdr "띄우기" 와 같은 명령·인자로, `<작업>` 대신 `<이름>` 을 준다. 사용자가 그때 다른 모델·강도를 말하면 그것을 쓴다.
+    - 지시는 `herdr agent prompt <이름> "<파일> 을 읽고 해."` 로 보내고, `herdr agent wait`·`agent read` 로 결과를 읽는다.
+  - 지시는 파일로 써 두고 그 경로를 준다.
   - 규모가 크면 묻지 않고 레포·화면 묶음으로 탭을 나눠 동시에 돌린다. 같은 파일을 두 탭이 고치지 않게 범위를 자른다.
 - **맡긴 탭이 작업 내용에 관한 승인·질문에서 멈추면 대신 답하지 말고 사용자에게 알린다.**
 - 다 쓴 탭은 사용자에게 확인한 뒤 닫는다.
